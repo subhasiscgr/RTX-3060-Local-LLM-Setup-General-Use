@@ -1,0 +1,9 @@
+# Local working copy of subhasiscgr/RTX-3060-Local-LLM-Setup-General-Use.
+# Version history lives in git, so ad-hoc backups are never committed.
+*.bak
+*.bak-*
+*.orig
+*.rej
+nohup.out
+*.log
+.DS_Store
