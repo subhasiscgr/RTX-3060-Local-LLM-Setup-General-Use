@@ -1,0 +1,202 @@
+# Cold prefill, resident experts, and the context-window trap
+
+Recorded 2026-11-30. Machine: i5-11400, 46 GiB RAM, RTX 3060 12 GB (compute capability 8.6),
+CachyOS, a dedicated 250 GB NVMe at `/mnt/llm`. This file collects the measurements that made
+the context-window decision; [`llmsetup-current.md`](llmsetup-current.md) stays the
+implementation manifest and [`qwen27b.md`](qwen27b.md) keeps only the 27B artifact/quality notes.
+
+## 1. The rule this file records
+
+**Engine-level optimisation does not change the cold-prefill math.** A cold prompt has to be
+read in chunks; each chunk touches every expert of every layer. The bytes moved are
+
+```
+prompt tokens × layers × experts touched per token × bytes per expert that miss VRAM
+```
+
+A faster kernel changes how quickly those bytes are consumed, not how many there are. The
+only levers that change the math are:
+
+1. **resident experts** — a cache hit stays on the GPU; a miss crosses PCIe;
+2. **bytes per expert** — a smaller quant reduces both the resident footprint and the bytes of
+   every miss;
+3. **context window** — KV is VRAM-resident on the MoE engine, so every GiB given to KV is a GiB
+   taken from the expert cache. This is why "max context" is not automatically good.
+
+Consequently: prefer a smaller expert quant and a moderate context over a large context with a
+cold expert cache. A context number achieved by spilling or evicting KV is not a win — the
+evidence below is explicit on that point.
+
+## 2. Decision
+
+- **Keep Qwen3.8-Flash-Next (qfn, ~125B Gyro-M TQ2_0) at 131,072 context** as the main agent
+  model. It already runs on this system, has native 128K context, and its 10/512 active-expert
+  shape makes the context affordable.
+- **Keep Gemma-4-12B QAT Q4_0** as the unique case that fits in VRAM and therefore gives the
+  best prefill (53–57 tok/s at 131,072 context).
+- **Remove Qwen3.6-35B-A3B and Inkling-2-Mini.** Neither buys a context advantage here; both
+  spend their VRAM on KV/expert overflow and are slower on cold prompts.
+- Qwen3.8-27B and the llamAmpere experiment were tests, not installations.
+
+## 3. Qwen3.6-35B-A3B (installed UD-Q4_K_M, to be removed)
+
+### What the system actually measured
+
+| Item | Value | Source |
+|---|---|---|
+| weights | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`, 22,663,387,424 B = 21.11 GiB, MTP in GGUF | local file / HF MTP repo |
+| context | 262,144; `--kv q8_0 --kv-whole`; `--vram-reserve-mib 512` | `strata-qwen36-ud-q4_k_m.json` |
+| KV geometry | 544 B per row (11 full-attention layers × 2 KV heads × 256-d) ≈ **12.7 KB/token**, ~3.2 GiB at 262K | engine log: `q8_0 KV cache: 544 bytes a row` |
+| expert residency | 3,005–3,122 of 10,496 in VRAM (5.3–5.54 GiB); 7,491 outside in 13.5 GiB pinned RAM | engine load banner |
+| bytes per resident expert | ~1.8 MiB | 5.3 GiB / 3,005 experts |
+
+### Context versus resident experts (historical measurement)
+
+| context | KV | KV VRAM | experts in VRAM |
+|---:|---|---:|---:|
+| 131,072 | `q8_0` | 1.46 GiB | 3,788 (36%) |
+| 262,144 | `q8_0` | 2.92 GiB | **2,966 (28%)**, 5.3 GiB |
+| 262,144 | fp16 | 5.50 GiB | 1,519 (14%) |
+
+Doubling context from 128K to 256K cost ~1.46 GiB of KV and **822 resident experts**. Moving
+from `q8_0` to fp16 KV at 256K cost another ~2.6 GiB and **1,447 residents**. Neither change
+made the model faster; both made cold prefill depend more on PCIe. This is the reason the
+reference context in `llmsetup-current.md` is now **131,072 (128K)**.
+
+### k8v4: useful, but only a ~0.7 GiB lever
+
+The ChezRD fork (`~/chezrd.md`) put real K8V4 kernels on this model. Same fork binary, same
+model/flags/context, only `--kv` changed:
+
+| KV | Resident experts | VRAM for experts | Decode (fork) |
+|---|---:|---:|---:|
+| `q8_0` | 3,081 | 5.5 GiB | 88.7 tok/s |
+| `k8v4` | **3,467** | **6.2 GiB** | 89.3 tok/s |
+
+k8v4 buys **+386 residents (+12.5%, +0.7 GiB)** at 262K, and no measurable decode speedup.
+The fork itself was ~12–14% slower than the installed PolyStrata 0.2.20 engine with the same
+KV format (88.7 vs 101.1 tok/s). At 64K context the gain was only +96 experts — the trick pays
+in proportion to the context you keep. Engine switching to get k8v4 therefore trades speed for
+residency; it does not change the prefill byte count.
+
+### Smaller quant instead of a bigger context
+
+`UD-IQ4_XS` from Unsloth's **MTP-GGUF** repo is `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`,
+18,209,036,576 B (16.96 GiB) — 4.15 GiB smaller than the installed file while keeping the
+in-GGUF MTP head. (The non-MTP repo's file is 17.73 GB and drops MTP.) At ~0.80–0.87× expert
+bytes it should hold roughly **3,700–4,100 residents (+20–35%)** at 128K/`q8_0`, and combining
+it with k8v4 would add another ~450–550 experts — but that combination is untested in
+`xyehya`'s q36 fork and would cost the fork's speed penalty. The MTP repo's IQ4_XS on the
+current engine is the lower-risk move. Quality reports show no statistically significant
+difference among Unsloth's Q4 variants of this model.
+
+The loop behaviour that previously made this model unreliable is addressed by the current
+research-ledger plugin (see `llmsetup-current.md` §4.14), so loop proneness is no longer a
+reason to keep or drop the model. The reason to drop it is the prefill/residency math above.
+
+## 4. Inkling-2-Mini (installed UD-Q4_K_XL, to be removed)
+
+| Item | Value | Source |
+|---|---|---|
+| weights | `Inkling-2-Mini-UD-Q4_K_XL.gguf`, 17,629,760,736 B = 16.42 GiB | local file |
+| context | 262,144; `--kv fp8 --vram-pool --loop-bf16 --lock-experts --threads 12` | `strata-inkling-2-mini-ud-q4_k_xl.json` |
+| VRAM pool | 8,212 MiB claimed of 8,724 MiB free; 512 MiB reserve outside it | engine log |
+| expert residency | 1,677–1,841 of 3,072 in VRAM (8.0 GiB); 1,231–1,395 outside in ~7.0 GiB pinned RAM | engine log |
+| cold prefill sample | 6,026 prompt tokens read in 5,660 ms (**1,063 tok/s**); a later 39-token follow-up reused 38 tokens in 25 ms | engine log |
+
+Candidate replacement: ISTA-DASLab `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`,
+11,425,259,648 B (10.64 GiB), 3.50 bpw, non-uniform per-tensor GGUF, published at 99.2% of
+the base model's task average. At ~2.7–3.2 MiB per expert the same 8 GiB slot budget should
+hold roughly **2,500–2,900 residents (+35–60%)**, and host pinned memory falls to ~4–5 GiB.
+That is the better lever: a 5.8 GiB smaller expert set, not a longer context. Caveats: the card
+requires llama.cpp b12611+ (and b12720+ for its separate DSpark draft); the local `strata-poly`
+binary contains every quant type the file uses but exposes no version string, so load it with
+`strata-poly --model <file> --tokens 1,2,3 --max-new 8` before adopting it. The file has no
+in-GGUF MTP; the current profile uses `--lookup 3` instead.
+
+Inkling's looped architecture (middle 12 of 24 layers run three times) makes prefill especially
+sensitive to expert residency: a miss is paid once per pass, not once.
+
+Sampling note: Inkling 2 must run at **temperature 1**. At lower temperatures it gets stuck in
+reasoning loops (endless re-derivation without converging). That is a sampling behaviour,
+distinct from the looped architecture above — the architecture only inflates prefill cost; it
+does not cause the loops.
+
+## 5. Qwen3.8-27B benchmarks (moved from `qwen27b.md`)
+
+Artifact: `~/Downloads/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf`, 9.72 GiB, `qwen35`
+architecture, 65 blocks + in-GGUF MTP head, hybrid gated-DeltaNet with full attention every
+4th layer, `head_count_kv = 4`, 256-d KV. Quality: 7/7 on the agent harness, zero tool-protocol
+failures across 36 calls (full table stays in `qwen27b.md`).
+
+### Speed and context on the hand-rolled llama.cpp build
+
+| Config | Max stable ctx | VRAM used / free | Decode |
+|---|---|---|---|
+| KV on GPU, **MTP on** | **16K** | 11066 / 865 MiB | **31.9 t/s** (66.6% draft acceptance) |
+| KV on GPU, **MTP off** | **32K** | 10892 / 1039 MiB | **20.6 t/s** |
+| KV on host (`--no-kv-offload`), MTP on | 64K | 10658 / 1273 MiB | **2.2–2.6 t/s** |
+
+- MTP costs ~800 MiB and buys 1.54× decode.
+- MTP-on at 32K *loads* but dies mid-generation with `CUDA error: out of memory`.
+- `--no-kv-offload` is a ~14× regression. The penalty is roughly constant from 16K to 64K, so
+  it is per-token PCIe latency, not throughput. KV lives in anonymous system RAM (3.27 GiB at
+  64K, `Swap: 0`, `VmSwap: 0`) — llama.cpp has no KV-to-disk spill path at all.
+
+Against Gemma-4-12B's 53–57 t/s at 131K on the same card, this model traded ~40% decode speed
+for context. On a 12 GB card, 16K/32K is its honest operating range — not a context advantage.
+
+### llamAmpere (2026-11-28/29): large context, unusable in practice
+
+Separate engine and model: `/mnt/llm/llamAmpere/llamampere-v0.7.5.1-.../llama-server`,
+`qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf` (11.24 GB), a 300 MiB LSA sidecar, launched
+with `--preset 12dense` on `:8010`. KV was compressed to `sjkvarn4` with lossy LSA sparse
+attention (`keep_frac=0.195`):
+
+| Mode | Context | VRAM | Note |
+|---|---:|---|---|
+| headed (1024 MiB margin) | 196,608 (192K) | ~11.0/12 GB | benchmark mode |
+| headless (500 MiB margin) | 262,144 (256K) | ~11.0/12 GB | headline number |
+
+Benchmarks (83 complete tasks, headed 192K, temp 0.3):
+
+| Metric | Median | Range |
+|---|---:|---:|
+| Decode (per-token eval, MTP on) | **~48 t/s** | 35–60 t/s |
+| Prefill (prompt eval) | **~381 t/s** | 27–705 t/s |
+| MTP draft acceptance | **~0.65** | 0.44–0.92 |
+
+Representative long prompts: 60,444 tokens prefilled at 555 t/s; 31,187 at 636; 13,911 at 691;
+8,848 at 381. The context number was real but the cache was not resident:
+
+1. The preset disabled the prompt cache (`--cache-ram 0 --no-cache-disk`), so every request
+   re-prefilled its whole prompt — observed 7,739 tokens/20 s, 94,911/217 s, 118,597/268 s.
+2. `sjkvarn4` + LSA kept only a small GPU-resident window and sealed older KV into pinned host
+   RAM; long prompts logged ~32,096 resolves per layer and ~1.5–1.8 MiB fetched plus ~2 MiB
+   read from host *per resolve*.
+3. Later launcher patches (`--cache-ram 8192`, `--cache-reuse 512`) were recorded, not validated.
+
+**Lesson:** 192K–256K on a 12 GB card is achievable only by compressing and spilling KV off the
+GPU. Repeated re-prefill and host eviction cost more than the context is worth. This is the
+general case of the rule in §1 — it is not a defect of one model.
+
+### Mac Mini (16 GB unified) — untested possibility, not a result
+
+9.72 GiB of weights leave ~6 GB for OS, client and KV; at ~52–62 KiB/token the realistic
+ceiling is likely 8–16K and swap-bound. `--no-kv-offload` is pointless on unified memory.
+`iogpu.wired_limit_mb` changes residency policy, not throughput, and needs measurement on the
+Mac before any figure here is treated as a result.
+
+## 6. Rules of thumb carried forward
+
+- Quantize KV **before** shrinking context — but price the expert cache, not just the KV bytes.
+- A quant that makes experts smaller is worth more than a flag that makes context bigger: it
+  improves both residency and the bytes per miss.
+- Keep the context at the model's comfortable point (131,072 here) and keep both the engine
+  `--max-context` and the OpenCode provider `limit.context` in sync.
+- Treat any context number that depends on KV eviction or a host-only cache as non-resident and
+  therefore not a benefit for agent traffic.
+- Judge cold prefill on a real prompt from the engine log (tokens read / seconds), never by
+  extrapolating from KV size or a benchmark with reused prefixes.
+- Sources: local engine logs and configs under `/mnt/llm/polystrata/`, `~/chezrd.md`,
+  `qwen27b.md`, Unsloth and ISTA-DASLab model cards, HF file listings.

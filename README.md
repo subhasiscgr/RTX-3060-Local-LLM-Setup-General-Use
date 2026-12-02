@@ -1,2 +1,225 @@
-# RTX-3060-Local-LLM-Setup-General-Use
-GPU: RTX 3060 12GB, System RAM: 48GB, Local LLM Config and Benchmarks, General purpose (not coding-centred), batch document processing planned for future
+# Documentation index — local LLM + agent workstation
+
+This directory is the **recovery and implementation documentation** for a single-user,
+offline-first agentic workstation: a CachyOS machine where an OpenCode V2 client talks to
+local OpenAI-compatible inference engines, a durable memory plugin, zero-token session
+history search, custom MCP tools, and a set of agents/skills.
+
+The docs were written from the live system (processes, ports, service state, on-disk configs,
+engine logs and A/B measurements) and from the build/decision history in the OpenCode session
+store. They are written so that another LLM or a competent operator can **rebuild an
+equivalent system from scratch on different hardware** — not to be copied verbatim.
+
+> **Golden rule:** the architecture, invariants and mechanisms are portable; **every number
+> (ports, VRAM budgets, context sizes, quant choices, thread counts, timeouts) is
+> machine-specific**. Re-derive those values on the target host. Never treat reference
+> performance numbers as requirements.
+
+---
+
+## Authority and precedence
+
+The files do not all carry the same weight. When they disagree, use this order:
+
+| Question | Authoritative file |
+|---|---|
+| How the system is built and what must be preserved | [`llmsetup-current.md`](llmsetup-current.md) |
+| Quick rebuild / checklist only | [`llmsetup-onepage.md`](llmsetup-onepage.md) (explicitly derived from the manifest) |
+| Verbatim text of prompts, agents and skills | [`llmsetup-agent-prompts.md`](llmsetup-agent-prompts.md) (wins for prompt content) |
+| Full source of custom code and tuned parameters | [`llmsetup-custom-code.md`](llmsetup-custom-code.md) |
+| Exact live configuration of the 125B MoE engine | [`flash_next.md`](flash_next.md) |
+| Why the context/expert-cache decisions were made | [`prefill.md`](prefill.md) |
+| Artifact/quality details for the 27B test model | [`qwen27b.md`](qwen27b.md) |
+| The GTX 970 VM appliance | [`qwen4b.md`](qwen4b.md) |
+| The 2026-11-16 freeze and boot-loader incident | [`nvunlock_freeze.md`](nvunlock_freeze.md) |
+| Meaning of Unsloth Dynamic / GGUF quant names | [`unsloth.md`](unsloth.md) |
+
+An older Windows-oriented `llmsetup.md` in Downloads is **superseded** by
+`llmsetup-current.md`; only its agent/skill content was carried over.
+
+---
+
+## File-by-file catalog
+
+### 1. `llmsetup-current.md` — Implementation manifest *(start here)*
+
+**Purpose / utility:** the primary, portable specification. Describes what the system is, the
+invariants to preserve, a reference deployment, and a rebuild procedure stated as
+*what to do and why* rather than verbatim commands.
+
+**Contents:** system topology; invariants (one engine resident, model identity as a table
+entry, etc.); reference deployment; rebuild procedure (dedicated no-atime volume, engines,
+model acquisition, per-model launch configs, server lifecycle, provider registration,
+lifecycle plugin, memory, session search, MCP wiring, agents/skills, loop-prevention and
+sampler guards, system optimizations); automation contracts; verification checklist; failure
+modes and lessons; portable file map; recovery-code index; appendices with the concrete
+machine instance, minimal rebuild order, limitations, engine leads, and adapter precision
+notes.
+
+**Use it when:** rebuilding the stack, auditing whether an invariant still holds, or looking
+up why a design choice was made.
+
+### 2. `llmsetup-onepage.md` — One-page rebuild sheet
+
+**Purpose / utility:** a condensed, printable version of the manifest for the build order and
+minimum verification. It explicitly defers to `llmsetup-current.md`.
+
+**Contents:** system summary; research guards; the agent step-cap warning; 13-step build
+order; minimum verification checks; configuration surface; out-of-scope note.
+
+**Use it when:** you need the sequence and the acceptance checks, not the reasoning.
+
+### 3. `llmsetup-custom-code.md` — Recovery archive of source and tuned parameters
+
+**Purpose / utility:** keeps the **full source** of locally written tools and the exact
+parameters of tuned components, so a lost setup does not require reinventing them. Each block
+records the live path, byte count and SHA-256 at capture time.
+
+**Contents (9 archived artifacts):** the `research-ledger` loop-prevention plugin
+(goal/candidate/attempt checkpoints, result fingerprints, escalation); the `polystrata`
+engine lifecycle supervisor (routing, start, swap, evict); the custom Python `web-search`
+MCP server (search backends, HTML extraction, credibility, ambiguity detection); the
+`pwfetch` Playwright/Firefox blocked-page fallback; model start scripts (`start-server.sh`,
+`run-gyro-m.sh`, `serve-gemma12b.sh`); shell/desktop plumbing (fish config, polkit agent,
+sway scripts, LAN forwarder units); tuned configs (`opencode.json`, `cli.json`, effective
+memory config); pins and parameters for off-the-shelf components; and a list of removed
+artifacts.
+
+**Note:** no credential values are stored — secrets appear only as `{file:...}` references.
+
+**Use it when:** restoring a custom tool, comparing a live file against its recorded hash, or
+re-deriving a tuned parameter on similar hardware.
+
+### 4. `llmsetup-agent-prompts.md` — Verbatim prompt archive *(Appendix C)*
+
+**Purpose / utility:** the verbatim text of the prompt artifacts on disk, with a re-verification
+history. Companion to the manifest; for prompt content this file wins.
+
+**Contents:** how the effective system prompt is composed (built-in base prompt → `AGENTS.md`
+→ agent body → skill body → plugin-injected context); registry status (registered vs
+advertised skills); global instructions (`AGENTS.md`: memory, tools, evidence, loops, blocked
+pages, research ledger, delegation, long-running work, communication/safety); agent bodies
+(`corpus-reader`, `general-purpose`, `linux-sysadmin`, `precise-explainer`,
+`rigorous-socratic-tutor`, `thoughtful-discussion-partner`, `tutor`); skill bodies
+(`library-corpus`, `library-corpus-ocr`); built-in `opencode` / `report` skill notes.
+
+**Use it when:** reconstructing an agent or skill, auditing a prompt rule, or understanding
+why a skill is registered but not advertised.
+
+### 5. `flash_next.md` — 125B MoE engine, current implementation
+
+**Purpose / utility:** an exact snapshot of the resident `Qwen3.8-Flash-Next "Gyro-M"` engine
+as read from the running process, its config and startup log. Nothing here is inferred from
+documentation alone.
+
+**Contents:** host/OS and hardware table; model shape and quantization; software stack; exact
+launch configuration; runtime decisions (memory guard, host-resident expert arena, GPU expert
+cache, streamed/pinned KV, prefill chunking, CPU pool, sm_86 switches, CPU vision reader);
+optimisations and their measured worth; A/B measurements (nv-uefi-unlocker, CPU prefill
+share, conversation cache sizing, live timings); OpenCode client config; boot path and the
+nv-uefi-unlocker; operations and status endpoints; known limits; change log.
+
+**Use it when:** reproducing this engine's tuning, interpreting `/v1/status` output, or
+understanding the cost of a context/expert-cache setting.
+
+### 6. `prefill.md` — Cold-prefill measurements and the context-window decision
+
+**Purpose / utility:** the evidence behind the context-window and model-retention decisions.
+Records the rule that engine-level optimisation does not change cold-prefill math.
+
+**Contents:** the bytes-moved rule (prompt tokens × layers × experts touched × bytes per
+expert that miss VRAM); the three real levers (resident experts, bytes per expert, context
+size); the keep/remove decision; measurements for Qwen3.6-35B-A3B, Inkling-2-Mini, Qwen3.8-27B
+on the hand-rolled llama.cpp build, llamAmpere, and a Mac Mini note; rules of thumb.
+
+**Use it when:** choosing a context size or quant, or asking why a model was removed.
+
+### 7. `qwen27b.md` — 27B test artifact, quality notes
+
+**Purpose / utility:** artifact-specific and quality-harness notes for
+`Swift-1.5-Qwen3.8-27B (IQ3_XXS, GSQ-RCO)`. Explicitly **not installed** — run in place from
+`~/Downloads`. General speed/context findings were moved to `prefill.md`.
+
+**Contents:** GGUF artifact table and architecture notes (`qwen35` identifier, hybrid
+attention, MTP head); host/engine; quality harness and 7/7 results in both modes; status;
+Ternary Bonsai 2.5 observation.
+
+**Use it when:** evaluating that artifact or reproducing its quality test.
+
+### 8. `qwen4b.md` — GTX 970 VFIO VM appliance
+
+**Purpose / utility:** documents the small appliance that replaced the earlier
+`qwen2.5-0.5b` guest: one Qwen3.5-4B IQ3_XXS model behind a host-side adapter. No drafting,
+vision or web UI.
+
+**Contents:** why the GTX 970 needs a VM (open kernel modules reject GM204; legacy driver
+would disturb the host; nouveau has no reclocking); architecture diagram; hardware/IOMMU
+allocation; model and server; context/performance; LoRA adapter; GPU binding and privileges;
+OpenCode integration; quick reference commands; gotchas and maintenance.
+
+**Use it when:** maintaining or restoring the 4B guest, or revisiting the VFIO binding steps.
+
+### 9. `nvunlock_freeze.md` — Incident report (2026-11-16)
+
+**Purpose / utility:** a forensic record of two independent failures — a hard freeze during a
+newly enabled vision request, and subsequent unbootability caused by the nvunlock firmware
+loader hanging upstream of rEFInd — with the applied changes and the later boot-path decision.
+
+**Contents:** summary; inventory and disk-health checks; boot topology; timeline; analysis of
+the crash and of the loader log; root cause; built-in abort path; changes applied; proposals
+not applied; bypass options; open questions; recommendations; rollback; re-arming procedure
+and verified result; 2026-11-22 A/B test of the unlocker's benefit; appendices with partition
+inventories and engine config at freeze time.
+
+**Use it when:** diagnosing a similar freeze/unbootable state, or before any GPU stress test
+on a host with a firmware-unlock loader.
+
+> **Warning carried by the manifest and the one-pager:** before any stress or optimization
+> test, disarm a vendor firmware-unlock loader (OS entry first in `BootOrder`, auto-run marker
+> off, console unsuppressed) and know the one-time boot key.
+
+### 10. `unsloth.md` — Quantization glossary
+
+**Purpose / utility:** standalone reference for reading Unsloth Dynamic (UD) GGUF quantization
+IDs used throughout the other documents (`UD-Q4_K_XL`, `IQ3_XXS`, `TQ2_0`, etc.).
+
+**Contents:** UD/Q/IQ/TQ/K prefixes; S/M/L/XL/NL/XXS/XS/0/1 suffixes; quantization levels
+(Q2–Q8, IQ1–IQ4, TQ1/TQ2) with approximate bits per weight; GGUF terminology; a worked
+example of `UD-Q4_K_XL`; distinctions and references.
+
+**Use it when:** decoding a quant name or choosing between quant families.
+
+---
+
+## Conventions used across the set
+
+- **Authority markers:** the manifest's `[inferred]` tag marks conclusions rather than
+  observations. Appendices carry capture dates and re-verification history.
+- **Portability:** reference hardware is i5-11400 / 46–48 GB RAM / RTX 3060 12 GB (sm_86) /
+  CachyOS, with a dedicated NVMe at `/mnt/llm`. These are reference values, not requirements.
+- **Secrets:** credentials are referenced as `{file:~/.config/opencode/secrets/<name>}` with
+  mode-600 files; no key or password values appear in this documentation.
+- **Architecture invariants:** exactly one generation engine resident; model identity is a
+  table entry; cloud selection releases local engines; memory plugin owns the in-process
+  embedder; web search has no embedding or reranking step; session search is zero-token and
+  in-process.
+- **Agent step cap:** per-agent `steps` limits are this machine's choices, not requirements —
+  an implementer must ask the user which agents to cap and at what value, or remove the cap.
+- **Out of scope:** the document-processing pipeline is being rebuilt and is intentionally
+  absent from `llmsetup-current.md` and `llmsetup-onepage.md`; it will get its own file here
+  when workable.
+
+---
+
+## Suggested reading paths
+
+- **Rebuild the stack:** `llmsetup-onepage.md` → `llmsetup-current.md` →
+  `llmsetup-custom-code.md` → `llmsetup-agent-prompts.md`.
+- **Understand the main model's tuning:** `flash_next.md` → `prefill.md` → `unsloth.md`.
+- **Restore a custom tool:** find it in the `llmsetup-custom-code.md` inventory, copy the
+  archived source, then verify against the recorded SHA-256.
+- **Investigate a crash or boot problem:** `llmsetup-current.md` §7 → `nvunlock_freeze.md`.
+- **Rebuild agents/skills:** `llmsetup-agent-prompts.md` (registry status first) → the
+  agent/skill sections of the manifest.
+
+Machine-readable topic labels for these files are in [`TAGS.md`](TAGS.md).
