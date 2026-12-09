@@ -84,7 +84,7 @@ file for a task.
 | Tag | Meaning |
 |---|---|
 | `cachyos` | Reference host OS (i5-11400, 46–48 GB RAM, RTX 3060 12 GB, `/mnt/llm`). |
-| `gtx970-vm` | GTX 970 VFIO guest with Qwen3.5-4B. |
+| `gtx970-vm` | GTX 970 VFIO guest with Sharp-MiniCPM5-2B. |
 
 ---
 
@@ -101,7 +101,8 @@ file for a task.
 | `flash_next.md` | implementation-snapshot, measurement, decision-record | inference-engine, moe, model, quantization, gpu, client, boot, system-optimization | configure, operate, tune, explain | current |
 | `prefill.md` | measurement, decision-record | moe, dense, model, quantization, gpu, inference-engine | tune, explain | current, historical |
 | `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, inference-engine | explain, tune | not-installed, experiment, historical |
-| `qwen4b.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current |
+| `minicpm.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current |
+| `small_model_failure.md` | measurement, decision-record, appendix | dense, model, agents, inference-engine | explain, tune, troubleshoot | current |
 | `nvunlock_freeze.md` | incident-report, measurement | boot, gpu, system-optimization, inference-engine, model | troubleshoot, explain | historical, warning |
 | `unsloth.md` | glossary, appendix, derived | quantization, model | explain | current |
 
@@ -115,7 +116,7 @@ file for a task.
 - **`tune` / `quantization` / `context`** → `flash_next.md`, `prefill.md`, `unsloth.md`.
 - **`boot` / `warning` / `troubleshoot`** → `nvunlock_freeze.md`, and §7 of
   `llmsetup-current.md`.
-- **`vm` / `gtx970-vm`** → `qwen4b.md`.
+- **`vm` / `gtx970-vm`** → `minicpm.md`.
 - **`not-installed` / `experiment`** → `qwen27b.md`; also the removed models/artifacts in
   `prefill.md` and `llmsetup-custom-code.md` §10.
 - **`secrets`** → configuration sections of `llmsetup-current.md` and

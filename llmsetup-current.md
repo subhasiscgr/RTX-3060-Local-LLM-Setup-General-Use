@@ -6,8 +6,8 @@ without copying machine-specific tuning.
 
 **Scope.** Three local generation engines (two MoE + one dense vision), their client
 integration, automatic engine/model lifecycle, persistent memory (which owns its local
-embedder), zero-token local session-history search, MCP tool wiring, agents/skills, and the
-system-level optimizations that matter. Commands are deliberately **not** given verbatim;
+embedder), zero-token local session-history search, model-driven context pruning, MCP tool
+wiring, agents/skills, and the system-level optimizations that matter. Commands are deliberately **not** given verbatim;
 each section states *what operation* to perform and *why*, so the reader can map it to its own
 OS and tooling.
 
@@ -73,6 +73,10 @@ A single-user, offline-first general-purpose agentic workstation, not programmin
   exposes a `/search` popup (plus a command-palette entry) over past sessions. Searching,
   filtering and jumping to a match are in-process, zero-token operations — no model turn, no
   new agent tool and no cloud dependency (§4.10.1).
+- **Context pruning is delegated to the model**: a client plugin lets the model compress closed
+  spans of the conversation into dense summaries and prune superseded tool output, instead of
+  letting the client trigger one static compaction of the whole session at the context limit.
+  Stored history is never modified — only the transcript sent to the model is (§4.10.2).
 - **Research integrity is enforced outside the prompt**: a **browser-based fetch fallback**
   (Playwright/Firefox) for pages that answer 403/503 to plain HTTP clients, a
   **research-ledger plugin** that checkpoints goal, candidates and attempts per session,
@@ -124,6 +128,9 @@ Rules the diagram encodes:
   reworded query cannot masquerade as new evidence.
 - **Session search reads the client's own SQLite history in-process**; it adds no MCP server,
   model tool, embeddings or token cost, and is distinct from both memory capture and web search.
+- **Context pruning rewrites the outbound transcript only.** Stored session history stays
+  intact, so a pruned span is still recoverable from the session database; the cost is paid in
+  provider prompt-cache misses, not in lost text (§4.10.2, Appendix C).
 
 ---
 
@@ -695,6 +702,50 @@ when the wrapper is bypassed or the process is killed.
   250 messages per session, so "all past sessions" means all *indexed* history, not an unbounded
   archive (Appendix C).
 
+#### 4.10.2 Dynamic context pruning (`compress`)
+
+- Install the pruning plugin as an **npm package listed in `plugins`** — not a directory under
+  the auto-discovered `~/.config/opencode/plugins/` folder (§4.13.1). Here:
+  `@tarquinen/opencode-dcp`, tracked as `@latest`, installed build 3.2.2. The client CLI
+  (`plugin add`) installs the package and writes the global config entry; a manual edit of
+  `plugins` works the same way. The upstream project is "opencode-dynamic-context-pruning"
+  (now maintained under the Opencode-DCP organisation) and requires OpenCode V2.
+- **What it does.** It never mutates stored session history; it rewrites the transcript that is
+  sent to the model. Three strategies: a `compress` tool the model calls itself to replace closed
+  spans of conversation with dense technical summaries; deduplication of repeated tool calls with
+  identical arguments; and purging of errored tool *inputs* after a configurable number of turns
+  (the error message itself is kept). This is model-driven and selective — the client's own
+  compaction is static and fires on the whole session at the context limit.
+- **Surface.** The `compress` tool appears in the agent's tool list; `/dcp` opens the panel
+  (context breakdown, cumulative savings, manual-mode controls) and `/dcp-compress [focus]`
+  asks the model for one compression pass. Both commands are registered server-side and can be
+  listed with the client's command API. Child sessions are excluded by default
+  (`experimental.allowSubAgents` is false).
+- **Own configuration file**, separate from the client config and layered
+  global → `$OPENCODE_CONFIG_DIR` → project `.opencode/dcp.jsonc`. It is created automatically on
+  first run; here `dcp.jsonc` in the config directory.
+- **Thresholds must be relative to the model's own context window.** The compression limits
+  (`compress.minContextLimit`, `compress.maxContextLimit`) accept either a token count or a
+  `"X%"` string resolved against the model's declared `limit.context`; per-model overrides live
+  in `compress.modelMaxLimits` / `compress.modelMinLimits`, keyed `providerID/modelID`. The
+  upstream defaults are absolute (100000 / 50000), which is wrong for this machine: the model
+  catalogue spans roughly 36K to 1M tokens of context, so an absolute ceiling above a model's
+  window means the strong context-limit nudge can never fire for it. Percentages scale to
+  whatever model is selected — here `maxContextLimit: "80%"`, `minContextLimit: "40%"`.
+- **The config is read when the plugin initialises**, and `dcp.jsonc` is not in the client's
+  watched-file set: editing it does not take effect until the plugin is re-initialised
+  (`opencode reload`, or a restart). Editing `opencode.json` alone does not re-init the plugin
+  either — the client's watchers cover `AGENTS.md` and the skill directories, not the plugin's
+  own file.
+- **Trade-off:** pruning changes the prompt prefix, so the provider's cached prompt entries are
+  invalidated from that point onward. Upstream reports roughly 85% cache-hit rate with the
+  plugin against 90% without. The saving normally outweighs the miss in long sessions.
+- **Do not install a second pruning plugin.** A third-party package published under the
+  near-identical name `opencode-dcp` (a V2-specific rewrite) exists; two pruning plugins on one
+  transcript would fight over the same content. Upstream has also slowed development and points
+  new setups at a different tool (a local proxy, "Sleev", covering OpenCode/Claude Code/Codex
+  with the same ideas). DCP remains fully usable; the choice of replacement is a user decision.
+
 > **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
 > is being rebuilt and will get its own Markdown file in this directory once it is workable.
 
@@ -813,15 +864,19 @@ cannot find (npm names, or paths outside the discovery directories):
 ```jsonc
 "plugins": [
   "opencode-mem@latest",
-  "@nandoblanco/opencode-local-search"
+  "@nandoblanco/opencode-local-search",
+  "@tarquinen/opencode-dcp@latest"
 ]
 ```
 
 Backup first (`opencode.json.bak-<timestamp>`), validate with `python3 -m json.tool`, and
-save: config changes apply live, no restart. Verification after save is exactly four
-`loading plugin` lines, one per plugin (was 12). The startup reconciliation pass itself is
-runtime behaviour, not config: ten passes occurred in the startup minute, none afterwards —
-nothing to remove on the user side.
+save: config changes apply live, no restart. Verification after save is exactly one
+`loading plugin` line per configured plugin — five here, four before the pruning plugin was
+added (was 12). The startup reconciliation pass itself is runtime behaviour, not config: ten
+passes occurred in the startup minute, none afterwards — nothing to remove on the user side.
+
+The pruning plugin (§4.10.2) follows the same rule: it is an npm package in `plugins`, outside
+the discovery directory, and it was confirmed to load once per pass.
 
 **No task-scoped load/unload exists.** `setup()` may return a cleanup function that runs
 when the plugin unloads, and `registration.dispose()` removes its hooks/tools, but unload
@@ -1252,6 +1307,7 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
 | Cloud model selected | Unload polystrata + stop qfn + stop dense, per (session, model) | VRAM/RAM held during cloud use |
 | Any request while unloaded | Re-ensure the requested engine/model | Cold `run` fails |
 | Compaction / context assembly | Same guard hook | Wrong/absent model |
+| Context crosses the configured threshold | DCP nudges the model to compress closed spans | Context overflow, or one static full-session compaction |
 | Title generation | No reasoning + small cap | Title eats thinking budget |
 | polystrata MoE idle | Unload after configured seconds (qfn has no idle unload) | VRAM never returns |
 | Dense engine running | No idle timer; stop on switch/exit | Process survives a killed TUI |
@@ -1340,6 +1396,11 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     an older session returns that session and `Enter` lands on the matched message. The command
     palette lists "Search session history...", the server registers no additional LLM tool, and
     the same session is still reachable through `/sessions`.
+27. **Context pruning:** `opencode plugin list` shows `opencode-dcp`; the server log holds one
+    `loading plugin` line for it per load pass; the client's command API lists `dcp` and
+    `dcp-compress`; the agent's tool list contains `compress`; and after editing `dcp.jsonc` the
+    plugin is re-initialised (`opencode reload`) before the new thresholds count. Pruning must
+    leave the stored transcript intact — check the session database, not the model's view.
 
 ---
 
@@ -1464,6 +1525,18 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   Elevation goes through `pkexec` and a polkit dialog; a dismissed or unauthorised prompt is
   reported, not retried. On Windows/macOS the equivalent is UAC / the authorisation dialog;
   discover the mechanism per host instead of copying this recipe.
+- **Pruning the prompt invalidates the prompt cache** → context pruning rewrites the outbound
+  transcript, so the provider's cached prefix is invalidated from the first pruned span onward
+  (~85% cache hits with the plugin against ~90% without, upstream). The token saving is real and
+  the stored history is untouched, but the saving is bought with cache misses — not a free win.
+- **A context limit must be relative to the model that is actually loaded** → an absolute
+  threshold above a model's whole window is not a conservative setting, it is a disabled one:
+  the nudge can never fire before the window is already full. Express the threshold as a
+  percentage of the model's declared context, or per model id.
+- **A plugin's own config file is not watched by the client** → the client's watchers cover
+  `AGENTS.md` and the skill directories; a plugin that reads its own `*.jsonc` at init needs
+  `opencode reload` after an edit, and touching the client config does not re-init it. Verify
+  by counting a second `loading plugin` line in the server log, not by editing the file.
 
 ---
 
@@ -1480,6 +1553,7 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   mcp/web-search/server.py         # web-search MCP wrapper (internet, not session history)
   secrets/<name>                   # file-based secrets (mode 600)
   opencode-mem.jsonc               # memory plugin config
+  dcp.jsonc                        # context-pruning plugin config (its own file, not the client config)
 
 <LLM_ROOT>/                        # dedicated volume
   <moe-engine>/                    # polystrata checkout + venv + server wrapper
@@ -1543,7 +1617,7 @@ Recorded for reference; **do not treat as requirements**.
 
 | Item | Value |
 |---|---|
-| Client | OpenCode V2.2.6, native binary, shared background service |
+| Client | OpenCode V2.4.5, native binary, shared background service (2.4.6 available at time of writing) |
 | MoE engine | PolyStrata (`VecSzn/PolyStrata`, built on Strata), commit `a82999f` |
 | MoE engine root | `/mnt/llm/polystrata`, venv at `.venv` |
 | MoE API | `http://127.0.0.1:8080` (OpenAI `/v1`, Anthropic `/v1/messages`) |
@@ -1569,6 +1643,7 @@ Recorded for reference; **do not treat as requirements**.
 | Embeddings (memory only) | in-process Transformers.js `nomic-embed-text-v1` (768-d) inside `opencode-mem`; no standalone embedding service, and web search removed its old embedding reranker |
 | Memory | `opencode-mem` 2.41.1, `~/.opencode-mem`, UI `127.0.0.1:4747` |
 | Session search | `@nandoblanco/opencode-local-search` 1.2.0 (pinned via `@latest` in `plugins`); `/search` TUI popup + `Ctrl+P` palette entry + Desktop `Search` panel; zero-token read-only SQLite over `~/.local/share/opencode/opencode.db` |
+| Context pruning | `@tarquinen/opencode-dcp` 3.2.2 (tracked as `@latest` in `plugins`); own config `dcp.jsonc`; model-driven `compress` tool plus `/dcp` and `/dcp-compress`; thresholds `maxContextLimit "80%"`, `minContextLimit "40%"` of each model's declared context window; outbound-only, stored history untouched |
 | Web search | self-hosted SearxNG + local Python MCP; native websearch provider Tavily (distinct from session search) |
 | Other MCP | remote Exa, remote GitHub (PAT file); no document-processing MCP registered — the untested `library` server was removed 2026-11-27 |
 | Research ledger | `research.ledger` plugin; per-session JSON + `plugin.log` under `~/.local/share/opencode/research-ledger`; result fingerprints, blocked-retry counter, all-tools withdrawal, run interrupt |
@@ -1634,6 +1709,17 @@ was also removed from the client config (backup `opencode.json.bak-before-librar
 it was never a skill, only a local stdio server exposing largely untested tools, and it exited
 on config reload. Remaining MCP servers are `exa`, `github` and `web-search`.
 
+2026-12-08: added `@tarquinen/opencode-dcp` (Dynamic Context Pruning) as a fifth client plugin
+(backup `opencode.json.bak.20261208-121554`): a model-driven `compress` tool that replaces closed
+conversation spans with dense summaries, plus deduplication and errored-input pruning — all
+outbound-only, with stored history untouched. The plugin's own config file `dcp.jsonc` was added
+with **percentage** thresholds (`maxContextLimit "80%"`, `minContextLimit "40%"`) because this
+machine's model catalogue spans ~36K to 1M tokens of context and the upstream absolute defaults
+(100000/50000) sit above the window of the 64K local model. The plugin reads that file at
+initialisation and the file is not watched by the client, so `opencode reload` is required after
+an edit. Verified: one `loading plugin` line per pass, `/dcp` and `/dcp-compress` registered, and
+the `compress` tool present in the agent's tool list.
+
 ---
 
 ## Appendix B — Minimal rebuild order
@@ -1658,6 +1744,9 @@ on config reload. Remaining MCP servers are `exa`, `github` and `web-search`.
 8. Install memory plugin with provider inheritance; verify capture + recall.
 8b. Install the local session-search npm plugin in `plugins`; verify `/search` finds an older
     session with no model turn and `Enter` opens it at the matched message.
+8c. Install the dynamic-context-pruning npm plugin in `plugins`; verify the `compress` tool and
+    the `/dcp` commands are present, and express the compression thresholds as a percentage of
+    each model's context window rather than as absolute token counts.
 9. Install the browser fetch fallback (Playwright Firefox) and the research-ledger plugin;
    add the per-model sampling guard (`repeat_penalty`, `reasoning_budget_message`); **tell the
    user** that OpenCode stops an agent after a maximum number of tool-call rounds per turn,
@@ -1690,6 +1779,12 @@ rebuild order; it will be covered by its own Markdown file in this directory whe
    updated sessions and up to 250 messages per session, so very old or overflow history can be
    missed. The Desktop `Search` panel is marked experimental upstream; in the TUI the plugin is
    additive and the built-in `/sessions` picker remains available.
+4. Context pruning trades prompt-cache hits for tokens: pruning rewrites the outbound
+   transcript, so the provider's cached prefix is invalidated from the first pruned span onward
+   (upstream: ~85% cache-hit rate with the plugin against 90% without). Stored history is
+   untouched, so nothing is lost — but a long session that prunes often pays repeated cache
+   misses, and the plugin's thresholds have to be tuned per model family rather than left at the
+   upstream absolute defaults.
 
 ## Appendix D — Engine leads (brief, not validated here)
 

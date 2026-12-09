@@ -30,7 +30,8 @@ The files do not all carry the same weight. When they disagree, use this order:
 | Exact live configuration of the 125B MoE engine | [`flash_next.md`](flash_next.md) |
 | Why the context/expert-cache decisions were made | [`prefill.md`](prefill.md) |
 | Artifact/quality details for the 27B test model | [`qwen27b.md`](qwen27b.md) |
-| The GTX 970 VM appliance | [`qwen4b.md`](qwen4b.md) |
+| The GTX 970 VM appliance | [`minicpm.md`](minicpm.md) |
+| Small-model failure analysis (MiniCPM5-2B selection evidence) | [`small_model_failure.md`](small_model_failure.md) |
 | The 2026-11-16 freeze and boot-loader incident | [`nvunlock_freeze.md`](nvunlock_freeze.md) |
 | Meaning of Unsloth Dynamic / GGUF quant names | [`unsloth.md`](unsloth.md) |
 
@@ -146,20 +147,37 @@ Ternary Bonsai 2.5 observation.
 
 **Use it when:** evaluating that artifact or reproducing its quality test.
 
-### 8. `qwen4b.md` — GTX 970 VFIO VM appliance
+### 8. `minicpm.md` — GTX 970 VFIO VM appliance (Sharp-MiniCPM5-2B)
 
 **Purpose / utility:** documents the small appliance that replaced the earlier
-`qwen2.5-0.5b` guest: one Qwen3.5-4B IQ3_XXS model behind a host-side adapter. No drafting,
-vision or web UI.
+`qwen3.5-4b` guest: one Sharp-MiniCPM5-2B model behind a host-side adapter. No drafting,
+vision or web UI. Current served model: `Sharp-MiniCPM5-2B-Q6_K_XL.gguf` at `-c 65536`, q8 KV.
 
 **Contents:** why the GTX 970 needs a VM (open kernel modules reject GM204; legacy driver
 would disturb the host; nouveau has no reclocking); architecture diagram; hardware/IOMMU
-allocation; model and server; context/performance; LoRA adapter; GPU binding and privileges;
-OpenCode integration; quick reference commands; gotchas and maintenance.
+allocation; model and server; context/performance; GPU binding and privileges;
+little-coder agent integration (not OpenCode); quick reference commands; gotchas and maintenance;
+Appendix on nvdriver possibly removing the VM need; Appendix with little-coder system prompt pointer.
 
-**Use it when:** maintaining or restoring the 4B guest, or revisiting the VFIO binding steps.
+**Use it when:** maintaining or restoring the MiniCPM5-2B guest, or revisiting the VFIO binding steps.
 
-### 9. `nvunlock_freeze.md` — Incident report (2026-11-16)
+### 9. `small_model_failure.md` — MiniCPM5-2B selection evidence
+
+**Purpose / utility:** empirical comparison of small local models (<8B) on little-coder, showing
+why MiniCPM5-2B was chosen as the final model. Documents cross-model failure patterns and
+session-by-session tool-call behavior for LFM2-distill, LFM2.5-8B, Gemma-4-E4B, Spark-X2.5-4B,
+Ling-3.0-tiny, and MiniCPM5-2B.
+
+**Contents:** 12 cross-model failure patterns; per-model failure modes with session IDs;
+session evidence comparison table (7 sessions, Dec 8, 2026); key differentiators for
+MiniCPM5-2B (native tool calling, OS-appropriate package manager, pkexec policy
+internalization, no capability denial, honest failure reporting, no hallucinated results);
+caveat: MiniCPM5-2B cannot drive interactive CLI menus (yay cleanBuild prompt).
+
+**Use it when:** understanding why this model was selected, or evaluating small-model
+agentic capability on similar hardware.
+
+### 10. `nvunlock_freeze.md` — Incident report (2026-11-16)
 
 **Purpose / utility:** a forensic record of two independent failures — a hard freeze during a
 newly enabled vision request, and subsequent unbootability caused by the nvunlock firmware
@@ -178,7 +196,7 @@ on a host with a firmware-unlock loader.
 > test, disarm a vendor firmware-unlock loader (OS entry first in `BootOrder`, auto-run marker
 > off, console unsuppressed) and know the one-time boot key.
 
-### 10. `unsloth.md` — Quantization glossary
+### 11. `unsloth.md` — Quantization glossary
 
 **Purpose / utility:** standalone reference for reading Unsloth Dynamic (UD) GGUF quantization
 IDs used throughout the other documents (`UD-Q4_K_XL`, `IQ3_XXS`, `TQ2_0`, etc.).
