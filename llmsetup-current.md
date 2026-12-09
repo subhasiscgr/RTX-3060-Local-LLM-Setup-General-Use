@@ -318,7 +318,16 @@ Model pairing used here:
 |---|---|---|---|---|---|
 | Primary agent/code | *(vacant since 2026-11-30)* | Qwen3.6-35B-A3B assets removed; polystrata engine retained with no model | polystrata (`:8080`), unused | — | — |
 | Large reasoning / long context | Qwen3.8-Flash-Next Gyro-M ("qfn", ~125B total, 10 of 512 experts active) | `TQ2_0`, ~86 GiB + ~29.9 GiB host expert arena + F16 projector | strata/qfn (`:8085`) | suffix drafts (`--spec 4`); MTP off | text + image + reasoning |
+| Large reasoning / long context (alternative) | Swift-Qwen3.8-Flash-Next Gyro-M TQ2_0 (zacaj, ~125B total, 10 of 512 experts active) | `TQ2_0`, ~92 GiB + ~29.9 GiB host expert arena + F16 projector | strata/qfn (`:8085`) | suffix drafts (`--spec 4`); MTP off | text + image + reasoning |
 | Vision / screenshots / mixed modal work | Gemma 4 12B (dense) | Unsloth `QAT-UD-Q4_K_XL`, 6.72 GB + 0.18 GB F16 projector + 0.24 GB MTP | llamAmpere (`:8008`), 256K ctx | **External** `mtp-gemma-4-12B-it.gguf` | text + image |
+
+**Alternative variant notes (Swift-Qwen3.8-Flash-Next-Gyro-M-TQ2_0, zacaj repo):**
+- **Source:** `zacaj/Swift-Qwen3.8-Flash-Next-Gyro-M-TQ2_0_GGUF` on Hugging Face (combines Swift 1.5 finetuning with Gyro-M quantized experts from agentionai)
+- **Author's claims (not independently tested):**
+  - vs ISTA DASLab's IQ3_XXS Swift-1.5: ~5 GB less system RAM; scores 4% better; similar reasoning/tokens/turns; 3% less errors; cheats 5% less
+  - vs agentionai's Gyro-M: same size; scores 2% better; 25% less reasoning; finishes in 21% less total tokens and 15% fewer turns; 2% less errors
+- **Safeguards:** NOT the abliterated variant — retains original safeguards for agentic tasks
+- **Download:** 3 shards (~92 GiB total) + mmproj-F16.gguf (~904 MB)
 
 Why these choices (historical): the 35B's larger quant variant required a different engine and more
 RAM/VRAM than available; the selected one is in the engine's official support matrix. The
@@ -731,7 +740,16 @@ when the wrapper is bypassed or the process is killed.
   upstream defaults are absolute (100000 / 50000), which is wrong for this machine: the model
   catalogue spans roughly 36K to 1M tokens of context, so an absolute ceiling above a model's
   window means the strong context-limit nudge can never fire for it. Percentages scale to
-  whatever model is selected — here `maxContextLimit: "80%"`, `minContextLimit: "40%"`.
+  whatever model is selected.
+- **2026-12-09 fixes applied (diagnosis in session `ses_da7fcaf…`):**
+  - `maxContextLimit: "60%"` (was `"80%"`) — the imperative CONTEXT_LIMIT nudge now fires at
+    ~157K tokens for the 262K minimax-m3.1-flash window, **well before OpenCode's native
+    compaction** (~200K+), preventing the boundary-ID orphaning bug.
+  - `minContextLimit: "20%"` (was `"40%"`) — soft nudges stay active longer.
+  - `nudgeForce: "strong"` (was default `"soft"`) — nudges anchor on **user-role** messages so
+    the model reads them as a fresh instruction, not a note buried in its own earlier text part.
+  - `showCompression: true` (was default `false`) — compression summaries visible in chat.
+  - `autoUpdate: false` — prevents npm from overwriting the locally built PR #693 fix.
 - **The config is read when the plugin initialises**, and `dcp.jsonc` is not in the client's
   watched-file set: editing it does not take effect until the plugin is re-initialised
   (`opencode reload`, or a restart). Editing `opencode.json` alone does not re-init the plugin
@@ -1307,7 +1325,7 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
 | Cloud model selected | Unload polystrata + stop qfn + stop dense, per (session, model) | VRAM/RAM held during cloud use |
 | Any request while unloaded | Re-ensure the requested engine/model | Cold `run` fails |
 | Compaction / context assembly | Same guard hook | Wrong/absent model |
-| Context crosses the configured threshold | DCP nudges the model to compress closed spans | Context overflow, or one static full-session compaction |
+| Context crosses the configured threshold | DCP nudges the model to compress closed spans (CONTEXT_LIMIT nudge at 60%, TURN/ITERATION nudges at 20% with `nudgeForce: "strong"`) | Context overflow, or one static full-session compaction; boundary-ID orphaning if native compaction runs first |
 | Title generation | No reasoning + small cap | Title eats thinking budget |
 | polystrata MoE idle | Unload after configured seconds (qfn has no idle unload) | VRAM never returns |
 | Dense engine running | No idle timer; stop on switch/exit | Process survives a killed TUI |
@@ -1401,6 +1419,9 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     `dcp-compress`; the agent's tool list contains `compress`; and after editing `dcp.jsonc` the
     plugin is re-initialised (`opencode reload`) before the new thresholds count. Pruning must
     leave the stored transcript intact — check the session database, not the model's view.
+    **2026-12-09:** verified the loaded bundle contains `reconcileCompressionBlocks` (PR #693 fix,
+    upstream issue #551) and **no `resetOnCompaction`** — the fix preserves compression state
+    across native compaction, preventing the "startId not available" failure.
 
 ---
 
@@ -1643,7 +1664,7 @@ Recorded for reference; **do not treat as requirements**.
 | Embeddings (memory only) | in-process Transformers.js `nomic-embed-text-v1` (768-d) inside `opencode-mem`; no standalone embedding service, and web search removed its old embedding reranker |
 | Memory | `opencode-mem` 2.41.1, `~/.opencode-mem`, UI `127.0.0.1:4747` |
 | Session search | `@nandoblanco/opencode-local-search` 1.2.0 (pinned via `@latest` in `plugins`); `/search` TUI popup + `Ctrl+P` palette entry + Desktop `Search` panel; zero-token read-only SQLite over `~/.local/share/opencode/opencode.db` |
-| Context pruning | `@tarquinen/opencode-dcp` 3.2.2 (tracked as `@latest` in `plugins`); own config `dcp.jsonc`; model-driven `compress` tool plus `/dcp` and `/dcp-compress`; thresholds `maxContextLimit "80%"`, `minContextLimit "40%"` of each model's declared context window; outbound-only, stored history untouched |
+| Context pruning | `@tarquinen/opencode-dcp` 3.2.2 (tracked as `@latest` in `plugins`); own config `dcp.jsonc`; model-driven `compress` tool plus `/dcp` and `/dcp-compress`; thresholds `maxContextLimit "60%"`, `minContextLimit "20%"`, `nudgeForce: "strong"`, `showCompression: true`, `autoUpdate: false`; PR #693 fix applied (replaces cache dist with local build containing `reconcileCompressionBlocks`, no `resetOnCompaction`); outbound-only, stored history untouched |
 | Web search | self-hosted SearxNG + local Python MCP; native websearch provider Tavily (distinct from session search) |
 | Other MCP | remote Exa, remote GitHub (PAT file); no document-processing MCP registered — the untested `library` server was removed 2026-11-27 |
 | Research ledger | `research.ledger` plugin; per-session JSON + `plugin.log` under `~/.local/share/opencode/research-ledger`; result fingerprints, blocked-retry counter, all-tools withdrawal, run interrupt |
@@ -1719,6 +1740,25 @@ machine's model catalogue spans ~36K to 1M tokens of context and the upstream ab
 initialisation and the file is not watched by the client, so `opencode reload` is required after
 an edit. Verified: one `loading plugin` line per pass, `/dcp` and `/dcp-compress` registered, and
 the `compress` tool present in the agent's tool list.
+
+2026-12-09: diagnosed and fixed DCP's "nudges ignored" and "compress fails with stale boundary
+IDs" (session `ses_daedc0ff…`, `ses_da7fcaf…`). Root causes: (1) 80%/40% thresholds meant only
+soft TURN/ITERATION nudges fired until 209K tokens; `nudgeForce: "soft"` put them on assistant
+text parts. (2) OpenCode's native compaction triggered `resetOnCompaction()`, which wiped
+`messageIds` and re-numbered from `@1@`, orphaning pre-compaction boundary IDs (``/``) → next
+`compress` call failed with "startId not available". Upstream issue #551, closed #541.
+
+Fixes applied:
+- `dcp.jsonc`: `maxContextLimit "60%"`, `minContextLimit "20%"`, `nudgeForce: "strong"`,
+  `showCompression: true`, `autoUpdate: false`.
+- Built and installed PR #693 (`Jj202307/opencode-dynamic-context-pruning` branch
+  `fix/compress-only-guard`, sha `5403e49148d38700e6a1f5950063e0a569403a2b`) merged onto
+  upstream `4ceee97` (v3.2.2); 133/133 tests pass. Replaced the npm cache dist
+  (`~/.cache/opencode/npm/@tarquinen/opencode-dcp@latest/.../dist/index.js`) with the local
+  build (backup kept). Verified: loaded bundle has `reconcileCompressionBlocks` (3 refs), **zero
+  `resetOnCompaction`**. Removed failed local plugin directories
+  (`~/.config/opencode/plugins/dcp-pr693*`). Config backups at
+  `dcp.jsonc.bak-20261209-132542` and cache dist `.bak-<ts>`.
 
 ---
 
