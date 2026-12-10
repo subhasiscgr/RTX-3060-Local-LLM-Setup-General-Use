@@ -61,7 +61,12 @@ A single-user, offline-first general-purpose agentic workstation, not programmin
     is stopped to free the card (experts live in a host-resident arena, K/V in pinned host RAM);
   - a medium 35b **MoE engine** (formerly `qwen3.6-35b-a3b-ud-q4_k_m` / Inkling 2 Mini):
     the polystrata binary and `:8080` server are retained, but both models and their
-    OpenCode provider entries were removed on 2026-11-30, so this engine is currently unused;
+    OpenCode provider entries were removed on 2026-11-30, so this engine is currently unused.
+    **Qwen3.6-35B-A3B is superseded by Qwen4-35B-A3B** (weights Dec 2026), which runs on the
+    **Magnitude** or **Strata** inference engine; that path is **untested here**. Only Strata is
+    documented to support *looped inference* (recurrent depth), and only for Unsloth **UD** quants
+    — not IQ quants; other looped adapters exist only for MLX or vLLM (unquantized). Details in
+    Appendix E;
   - a small 12b **dense llama.cpp engine** that does smaller agentic tasks;
 - **A coding/agent client (OpenCode V2)** treats all three generation engines as ordinary
   OpenAI-compatible providers, and can also switch to a cloud model. Model selection is the only user
@@ -2135,3 +2140,29 @@ it is separate from the architecture-specific native support that makes Inkling 
 Practical rule: check the adapter card's base model **and** precision first, and only use a quantized
 base if the adapter explicitly lists that quant as supported. Otherwise plan on the BF16-class base
 (≈24+ GB for a 27B, ≈80 GB for vLLM BF16) or a separately trained/quantized adapter.
+
+### Qwen4-35B-A3B — the current 35B generation, and looped-inference support
+
+Qwen3.6-35B-A3B (April 2026) is **superseded by Qwen4-35B-A3B** (weights released 2026-12-03/04).
+Both are 35B-total / ~3B-active MoE with 40 layers and 256 experts (8 routed + 1 shared); Qwen4
+adds ~20B parameters of per-layer n-gram embeddings (~57B stored), Qwen Sparse Attention, and a
+native ~1M-token context. It is the model to target for the medium 35B engine. Two local engines
+support it:
+
+- **Magnitude** — v0.3.16 (2026-12-04) added Qwen4-35B-A3B with NVFP4 weights, a DFlash2 drafter,
+  and Unsloth GGUF quants (Q2/Q3/Q6/Q8). It has **no** looped-inference mode.
+- **Strata** — v0.2.26/0.2.27 added Qwen4-35B-A3B with an optional **Loop** (looped transformer /
+  recurrent depth, ~2 passes) that re-runs part of the network to trade extra compute for quality.
+  Strata is the **only** engine documented to support looped inference, and only for **Unsloth UD
+  Q4/Q3 packs and Strata `.strata` packs — not IQ quants** (UD-IQ4_XS, UD-IQ3_XXS, …). Loop is off
+  by default, and MTP/speculative decoding may not work in looped mode.
+
+**The Qwen4 path is untested on this machine.** No Qwen4 weights are installed, the looped mode has
+not been benchmarked here, and the installed `polystrata` build must be confirmed to support Qwen4
+(Strata 0.2.26+ / PolyStrata poly.10+). Vendor/community claims (roughly +15–20% quality at
+roughly 2× slower decode) are **not verified locally**.
+
+Other looped-inference adapters exist — e.g. `sliderforthewin/Looped-Qwen4-35B-A3B`,
+`0xBakeer/Loop4-HC-v3.0`, `halofx/Qwen4-35B-A3B-Looping-Adapter` — but they ship **only MLX packs or
+a vLLM plugin**, and the vLLM path runs on a BF16/FP8 (effectively unquantized) base, not a low-bit
+GGUF quant. They do not fit this GGUF/quantized setup, and the adapter-base rule above still applies.
