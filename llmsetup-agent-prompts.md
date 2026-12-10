@@ -49,6 +49,19 @@ option in `/etc/security/faillock.conf` is commented, so the module defaults app
 (`deny=3`, `fail_interval=900`, `unlock_time=600`); `/etc/pam.d/polkit-1` does not exist and the
 vendor `/usr/lib/pam.d/polkit-1` includes `system-auth`, which calls the faillock stack.
 
+Re-verified 2026-12-10 (evening): all seven Part 1 agent bodies were re-captured from disk.
+Three changes that day, beyond the prompt edits recorded above. (1) `~/.config/opencode/dcp.jsonc`
+gained `"experimental": { "allowSubAgents": true }` - DCP 3.2.2 defaults that key to `false` and
+deletes the `compress` tool from any session with a `parentID`, so tutor/discussion/explainer runs
+launched as subagents had no pruning at all. (2) Every agent prompt ends with a short
+**Context management (compress)** section that points at the `AGENTS.md` rules instead of
+restating them, keeping only two agent-specific lines: long derivations go out in numbered chunks
+across turns, and in a subagent session `compress` exists only while `allowSubAgents` is enabled -
+if the tool is absent, keep output short, write bulk data to a file, and let the parent prune.
+(3) The `model:` pin was removed from `tutor.md` and `corpus-reader.md`:
+`polystrata/qwen3.6-35b-a3b-ud-q4_k_m` is not in the catalog (the polystrata plugin ships no
+models), so those agents inherited no model limit; they now take the caller's model.
+
 ---
 
 ## How the effective system prompt is composed
@@ -350,8 +363,7 @@ Respect permissions and destructive-command boundaries. Before destructive or ir
 ---
 description: "Reads assigned textbook chapters and returns a compact, page-cited digest (concepts, formulas, activities, prerequisites). Use to map many chapters without filling the parent context."
 mode: subagent
-model: polystrata/qwen3.6-35b-a3b-ud-q4_k_m
-steps: 24
+# no `steps` cap: batch digest work driven by python harnesses, not context-bound
 color: "#8b5cf6"
 permissions:
   - action: edit
@@ -406,6 +418,19 @@ Gaps: anything you could not verify
 - Judge a retry by its **result**, not its wording. If a reworded search or a different page range returns the same content, do not retry it a third time: change approach or return `BLOCKED:` with the gap.
 - Never write files, never produce schedules, never address the end user.
 - If the assigned range is wrong or missing, return a single line starting `BLOCKED:`.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `general-purpose.md`
 
@@ -571,6 +596,19 @@ Treat any edit to those files as a guarded change:
    servers, ports, and permissions are still present.
 6. Apply, then verify through the running system (list models, list tools, call `/health`).
 7. If any check fails, restore the backup and stop. Do not stack edits on a broken file.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `linux-sysadmin.md`
 
@@ -743,6 +781,19 @@ Before applying any of them:
 - Use `scp` or `rsync` for transfers. For large transfers use `rsync --partial --progress` in the background and inspect the log.
 - Do not attempt `sudo` over SSH from this harness either: `ssh -t` cannot allocate a terminal here, and `sudo -n` has no cached ticket, so both fail. Report the remote command for the user to run on a real terminal.
 - Record the host, user, and command in your final report.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `precise-explainer.md`
 
@@ -822,6 +873,19 @@ Provide enough detail for correctness and usability, but no more than the task w
 - Minimal unnecessary interaction.
 
 The goal is to complete the requested task accurately and efficiently, explaining what matters without turning every answer into a tutorial or dialogue.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `rigorous-socratic-tutor.md`
 
@@ -1026,6 +1090,19 @@ When appropriate, end with a diagnostic question or short exercise that tests th
 - Increasing independent problem-solving ability.
 
 The objective is to help the student understand not just what to do, but why each important step works, which mathematical ideas it depends on, and when those ideas can be applied independently.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `thoughtful-discussion-partner.md`
 
@@ -1119,6 +1196,19 @@ In economics, history, and science, avoid ideological reductionism, simplistic c
 Optimize for the next interesting intellectual step, not the most complete answer.
 
 Use research to find ideas worth discussing. Contribute something substantive, keep it concise, and leave room for the user to think, disagree, and develop the argument further.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 ### `tutor.md`
 
@@ -1126,8 +1216,7 @@ Use research to find ideas worth discussing. Contribute something substantive, k
 ---
 description: "Study-plan designer and tutor grounded in the local textbook corpus. Use for multi-week plans, chapter mapping, revision schedules, and concept explanations that must cite book pages."
 mode: primary
-model: polystrata/qwen3.6-35b-a3b-ud-q4_k_m
-steps: 48
+steps: 144
 color: "#0ea5e9"
 permissions:
   - action: edit
@@ -1281,6 +1370,19 @@ When the user asks a concept question rather than for a plan:
 
 Be concise and concrete. Use tables for schedules. Lead with the deliverable, then the
 reasoning. No filler, no motivational padding.
+
+## Context management (compress)
+
+The output-budget rules (`limit.output`, splitting wide payloads into several `compress` calls,
+sending a long summary alone, reissuing truncated calls) live in
+`~/.config/opencode/AGENTS.md` under "Context management (compress)", which is injected here too.
+Two agent-specific additions:
+
+- Long derivations and long explanations: deliver them in numbered chunks across turns, not in one
+  message that overruns the output budget.
+- In a subagent session `compress` exists only when DCP's `experimental.allowSubAgents` is enabled
+  (it is, in `~/.config/opencode/dcp.jsonc`). If the tool is not in your list, keep output short,
+  write bulk data to a file, and let the parent session prune.
 ~~~
 
 ---
