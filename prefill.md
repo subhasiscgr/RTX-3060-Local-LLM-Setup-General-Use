@@ -180,12 +180,47 @@ Representative long prompts: 60,444 tokens prefilled at 555 t/s; 31,187 at 636; 
 GPU. Repeated re-prefill and host eviction cost more than the context is worth. This is the
 general case of the rule in §1 — it is not a defect of one model.
 
-### Mac Mini (16 GB unified) — untested possibility, not a result
+### Apple Silicon (M4 base, 16 GB unified) — measured 2026-12-09/10
 
-9.72 GiB of weights leave ~6 GB for OS, client and KV; at ~52–62 KiB/token the realistic
-ceiling is likely 8–16K and swap-bound. `--no-kv-offload` is pointless on unified memory.
-`iogpu.wired_limit_mb` changes residency policy, not throughput, and needs measurement on the
-Mac before any figure here is treated as a result.
+This replaces the earlier untested estimate for a 16 GB Mac (an 8–16K, swap-bound guess
+before any Mac measurement existed). Full report: [`mac_bench.md`](mac_bench.md) §4/§6.
+Machine: M4 base (`Mac16,10`), 16 GB unified memory, `iogpu.wired_limit_mb = 12288`
+(raised from the ~10.9 GiB default), ~120 GB/s shared CPU/GPU bandwidth with no separate
+VRAM; llama.cpp b11425/Metal, `-ctk q8_0 -ctv q8_0`, ub 512. Same artifact (10.44 GB /
+9.72 GiB):
+
+| Config | Ctx | GPU MiB | Prefill t/s | Decode t/s |
+|---|---|---:|---:|---:|
+| Base | 16K | 11,369 | 34.6–37.3 | 4.41–4.57 |
+| Base | 32K | 11,987 | 34.4–37.1 | 4.31–4.47 |
+| Base | 64K | — | — | ❌ OOM (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) |
+| + MTP n-max 4 | 16K | 11,792 | 31.6 | **2.24** (39% draft acceptance) |
+
+- **Budget Apple hardware is far less forgiving than budget PC hardware.** Against the PC
+  table above (31.9 t/s MTP-on at 16K, 20.6 t/s MTP-off at 32K), the M4 is ~7× slower at
+  decode, and **MTP flips sign**: it bought 1.54× on the 3060 but *halves* decode here
+  (4.5 → 2.24 t/s), because the IQ-quantized drafter adds latency per step while only 39%
+  of its tokens are accepted. Do not carry the PC numbers across.
+- **It is a dequantization wall, not a bandwidth or context wall.** 4.5 t/s × 10.44 GB
+  streams only ~47 GB/s — ~39% of the 120 GB/s ceiling (theoretical ~11.5 t/s, practical
+  ~7–8 t/s). The mixed-quant zoo (869 tensors across nine IQ/K formats) forces disparate
+  Metal dequant paths, and Apple GPUs have no integer tensor-core path for these formats:
+  each weight byte is expanded to FP32/BF16 in-kernel. Prefill is flat at 34–37 t/s from
+  16K→32K for the same reason (FFN dequant; attention is a rounding error with 4 KV heads
+  and 17/65 full-attention layers). No flag combination fixes this on Metal.
+- **Memory headroom is the binding constraint, and it is shared.** At 32K the model sits
+  at 11,987 MiB — 97.5% of the 12,288 MiB wired cap, ~300 MiB spare with a browser open —
+  and 64K OOMs. Raising `iogpu.wired_limit_mb` only moves the residency ceiling inside the
+  same 16 GB pool (trading OS/client headroom); it does not create RAM, and there is no
+  46 GiB system-RAM slack or separate VRAM to fall back on as on the PC (where host KV
+  was at least available, at a ~14× penalty). `--no-kv-offload` remains pointless on
+  unified memory. Honest operating range here: **16K safe, 32K absolute max, MTP off**.
+- **It is quant uniformity, not "the Mac is slow."** On the same machine, Gemma 4 12B in
+  uniform QAT-Q4_0 runs 88 t/s prefill and 16.0 t/s decode with MTP (10.9 without) at
+  128K context within 10.4 GiB, with vision (`mac_bench.md` §2/§4 head-to-head). A mixed
+  imatrix quant that is merely slow on CUDA can hit a wall on Metal: on a small
+  unified-memory target, price the quant's kernel path and the wired cap before context
+  size — and before file size/bpw.
 
 ## 6. Rules of thumb carried forward
 
@@ -199,4 +234,5 @@ Mac before any figure here is treated as a result.
 - Judge cold prefill on a real prompt from the engine log (tokens read / seconds), never by
   extrapolating from KV size or a benchmark with reused prefixes.
 - Sources: local engine logs and configs under `/mnt/llm/polystrata/`, `~/chezrd.md`,
-  `qwen27b.md`, Unsloth and ISTA-DASLab model cards, HF file listings.
+  `qwen27b.md`, `mac_bench.md` (Apple Silicon measurements in §5), Unsloth and ISTA-DASLab
+  model cards, HF file listings.
