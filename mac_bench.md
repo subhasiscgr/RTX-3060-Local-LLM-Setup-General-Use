@@ -1,0 +1,280 @@
+# Mac Local-LLM Benchmark Report — Gemma 4 12B, Qwen 27B, MLX/oMLX
+
+**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A)
+**Machine:** Apple M4 base (Mac16,10), 16 GB unified memory, 10-core GPU (Metal 4)
+**GPU wired cap:** `iogpu.wired_limit_mb = 12288` (raised from the ~10.9 GiB default); idle GPU accelerator memory ≈ 230 MiB
+**Nominal memory bandwidth:** ~120 GB/s (shared CPU/GPU pool — there is no separate VRAM)
+
+> **TL;DR verdict**
+> 1. On llama.cpp, Gemma 4 12B (Google QAT-Q4_0) is the production winner on this machine: **88–89 tok/s prefill, 16.0–16.3 tok/s decode with MTP, 128K context at 10.4 GiB GPU**, vision working.
+> 2. MLX (mlx-lm) **ties prefill (88.0 tok/s) but loses decode (10.1 tok/s)** — and loses MTP and vision entirely. oMLX would not change the kernel numbers.
+> 3. The Qwen 3.8 27B IQ3_XXS build "fits on paper" but runs at **4.5 tok/s decode** — a dequantization wall, not a bandwidth wall — and caps out at 32K context.
+> 4. The single-digit tok/s seen in the "What is a MOSFET" session is **real but misattributed**: at the ~14–16K-token positions of a live agentic session, decode drops to ~9 tok/s (see §3). The 16 tok/s headline is a *short-context* number.
+> 5. oMLX's SSD tiering spills the **KV cache**, not the weights. It does **not** let a model larger than RAM run (see §7).
+> 6. **2026-12-10 corollaries (§8A):** (a) 2 parallel slots initially *hurt* — non-unified slots lose prefix affinity (cache=0 full re-prefills) and a long prefill on one slot starves decode on the other (0.07–2 tok/s); fixed with a **unified KV pool** (131072 pool, 65536/slot limit, GPU 10,268 MiB). (b) **opencode-mem auto-capture** was silently issuing 16K-prompt structured-output calls to the local Gemma on session idle (180 s timeouts ×3, orphaned generations) — disabled. (c) Prefill at 15K+ context is **not flat**: incremental prefill falls to ~62–68 tok/s and full 15–16K cache-miss prefills take 170–215 s.
+
+---
+
+## 1. Methodology
+
+- All llama.cpp numbers: official macOS arm64/Metal build **b11425** (`~/.llama/engines/llama-server/llama-server`), single resident engine, `--parallel 1`, greedy (`temperature 0, top_k 1, seed 7`).
+- Benchmark harness (`bench_one.py`): prefill = 1,500-word seeded filler (≈2,005 tokens in the GGUF tokenizer) + "Reply with the single word OK." (8 tokens out); decode = essay prompt, 128 tokens (256 where noted).
+- MLX numbers: `mlx_lm.stream_generate` (mlx-lm on MLX 0.32.5), temp 0, same prompts; the harness reports `prompt_tps` / `generation_tps` / `peak_memory` directly. MLX tokenizes the filler to 1,989 tokens (−0.8% vs GGUF) — immaterial.
+- GPU memory via `ioreg -rc IOAccelerator` ("In use system memory"); MLX peak memory is MLX's own allocator metric and is not directly comparable to the ioreg figure.
+- Only one llama-server is resident at a time (supervised selection between the Gemma :8008 and Qwen :8090 engines on the shared 16 GB pool).
+
+### Models under test
+
+| Model | File | Size | Quantization | Notes |
+|---|---|---|---|---|
+| Gemma 4 12B IT (llama.cpp) | `gemma-4-12B-it-QAT-Q4_0.gguf` | 6.98 GB | Plain legacy **Q4_0** (`general.file_type = 2`), 328 Q4_0 tensors + 1 Q6_K (tied embedding/LM head) + F32 norms; 11.907 B params, **4.676 bpw** | Google quantization-aware-trained checkpoint (not post-hoc); uniform type everywhere else |
+| Gemma 4 12B IT QAT (Unsloth GGUF, current production since 2026-12-10) | `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf` | 6.72 GB | Despite the `UD-Q4_K_XL` name: flat **smart Q4_0** (329 Q4_0 tensors incl. `token_embd` — no Q6_K anywhere — + F32 norms); `general.name = 'Gemma-4 12B IT (smart Q4_0, QAT-lossless)'` | Unsloth's custom conversion aligns llama.cpp's FP16 block scales to Google's BF16 QAT lattice (vendor-claimed 99.96% byte-exact vs 24.77% for naive Q4_0; see §8A.2 note). Paired with a separate smart-Q4_0 MTP drafter `mtp-gemma-4-12B-it.gguf` (254 MB, arch `gemma4-assistant`) and the BF16 mmproj (175 MB) |
+| Gemma 4 12B (MLX) | `bambocher/gemma-4-12B-it-qat-mlx` (6 shards + MTP) | 7.90 GB main (+0.81 GB MTP, unused by mlx-lm) | MLX **affine 4-bit, group-size 32**, with many per-layer **8-bit** outliers and a 6-bit embedding | Same QAT source weights, different quant format — ~0.9 GB larger than the GGUF |
+| Swift Qwen 3.8 27B (llama.cpp) | `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf` | 10.44 GB | Mixed imatrix zoo: IQ3_XXS (83 tensors), IQ3_S (97), IQ2_S (72), IQ2_XXS (30), IQ2_XS (32), IQ4_XS (33), IQ1_S (4), Q4_K (19), Q6_K (8) + F32/BF16 | Hybrid arch `qwen35`: 65 blocks, 17 full-attention + 48 SSM layers, 4 KV heads |
+
+---
+
+## 2. Gemma 4 12B on llama.cpp — configuration sweep
+
+Baseline flags unless noted: `-ctk q8_0 -ctv q8_0 --flash-attn on -ub 1024 --spec-type draft-mtp --spec-draft-n-max 4`, prefill 2,005 tok, decode 128 tok.
+
+| Config | Prefill tok/s | Decode tok/s | GPU MiB | Verdict |
+|---|---:|---:|---:|---|
+| 64K ctx, MTP n-max 4 (base) | 87.1–88.9 | **16.25–16.28** | 9,382 | Reference |
+| 64K ctx, **no MTP** | 89.3 | 10.87 | — | MTP = **+49% decode** (82/176 accepted ≈ 47%) |
+| 64K ctx, MTP n-max 2 / n-max 6 | 89.4 / 89.3 | 14.25 / 14.65 | — | n-max 4 is the sweet spot |
+| 64K ctx, `-ub 2048` | 89.0 | 16.25 | — | No gain over ub 1024 |
+| 96K ctx, MTP | 85.6–89.6 | 15.05–16.26 | 9,883 | Free capacity |
+| **128K ctx, MTP (production at time of writing)** | **88.1** | **15.98** | **10,411** | **Adopted then** — leaves ~1.6 GiB under the wired cap. Superseded 2026-12-10, see below |
+| 2 slots × 64K, **non-unified** isolated KV (2026-12-10) | 76–77 (15K cache-miss) | **0.07–2.0 while other slot prefills** | ~10,249 | ❌ Slot-affinity loss: continuation on wrong slot re-prefills 15,120 tok cache=0 (193 s); long prefill starves other slot's decode (§8A.1) |
+| 2 slots, **unified pool 131072, per-slot limit 65536** (2026-12-10, current) | 74–80 (15–16K cache-miss); 62–68 incremental at 15K position | 6.0–7.4 at 15K position, both slots busy | 10,268–10,286 | ✅ Prefix survives slot hops (e.g. cache 17,896 / 26,088 tok); MTP acceptance 0.46–0.62 (§8A.2, §8A.4) |
+| 128K ctx, mixed KV `q8_0/q4_0` | **33.6** | 13.94 | — | ❌ Mixed K/V types disable the Metal FlashAttention fast path: **2–2.6× prefill regression** |
+| 64K ctx, V=f16 (`q8_0/f16`) | **42.2** | 13.83 | 9,301 | ❌ Same fast-path problem |
+| 64K ctx, KV f16/f16 | 88.6 | 16.08 | 10,195 | Works, but +0.8 GiB for nothing |
+| 192K ctx, MTP, ub 512 | 87.6 | 15.45 | 10,910 | Viable only with browsers closed |
+| 256K ctx, MTP, ub 512 | 86.4 | 14.96 | 11,838 | Text-only OK… |
+| 256K ctx + vision, ub 1024 | 70.4 | **11.97** | 12,161 | …but with vision it hits the 12,288 MiB cap and decode collapses |
+| 128K/192K/256K + vision, **ub 512** | — | — | — | ❌ **Server crash** (`GGML_ASSERT`: non-causal attention requires n_ubatch ≥ image tokens). ub 1024 is mandatory with vision |
+
+**Production config** (`~/.llama/serve-gemma12b.sh` at time of writing): QAT-Q4_0 + BF16 mmproj + MTP drafter, `--ctx-size 131072`, `-ctk q8_0 -ctv q8_0` (identical types!), `-ub 1024`, `--spec-type draft-mtp --spec-draft-n-max 4`, flash-attn on, batch 2048, `--cache-reuse 256`.
+
+**Production config (2026-12-10, supersedes the above):** Unsloth UD-Q4_K_XL (flat smart Q4_0, §1) + BF16 mmproj + smart-Q4_0 MTP drafter, `--parallel 2 --kv-unified --kv-unified-per-slot 65536 --ctx-size 131072 --cache-ram 1024` (shared 128K-token KV pool, 64K limit per slot), `-ctk q8_0 -ctv q8_0`, `-ub 1024`, `--spec-type draft-mtp --spec-draft-n-max 4`, flash-attn on, batch 2048, threads = P-cores (4). Verified after restart: `kv_unified='true'`, `n_slots=2`, `n_ctx_slot=65536`, GPU in-use 10,268–10,286 MiB of the 12,288 MiB cap. Rationale and the failure mode it fixes: §8A.1–8A.2.
+
+Key structural facts:
+
+- Gemma 4 **aliases KV across layer groups** (~21 KiB/token at q8_0, ≈0.95 GiB per 64K), so context is cheap; the binding constraint at 256K is the *compute/activation buffers + vision tokens* against the 12,288 MiB wired cap, not KV.
+- Prefill is **flat vs prompt length** (274 tok → 80.7 tok/s; 1,020 → 86.1; 2,011 → 86.2; 3,953 → 85.3; 15,992 → 80.7): attention is not the cost, FFN matmuls are (see §6). *(2026-12-10 refinement: that curve was short-prompt averages — incremental prefill at a 15K position drops to 62–68 tok/s on llama.cpp; see §8A.4.)*
+- Decode (no MTP) streams 6.96 GB of weights per token: 10.87 tok/s ≈ **76 GB/s effective** — well under the 120 GB/s theoretical peak (small-matmul inefficiency, KV reads, kernel launch overhead), i.e. decode is bandwidth-bound with MTP amortizing the target-model weight reads across ~4 verified tokens per graph.
+
+---
+
+## 3. Case study: why "What is a MOSFET" showed single-digit tok/s
+
+The server log (`~/.llama/logs/gemma12b.log`, 59 completed prompt/eval timing pairs) shows the benchmark number is **not what an agentic session experiences**. Prompt *text* is not logged, so the exact task ID of that session cannot be attributed — but the pattern is unambiguous:
+
+### 3.1 The position effect (the main cause)
+
+A fresh OpenCode/agentic session is **not** a 5-token prompt: system prompt + tool definitions + memory already total **~14,300 tokens** before the user types anything. Every token generated after that attends over (and reads KV for) all of it.
+
+Real timed pairs from the log (MTP on in all cases):
+
+| Prompt tokens | Generated | Decode tok/s | Draft acceptance |
+|---:|---:|---:|---:|
+| 14,303 | 50 | **8.13** | 26/92 = **28%** |
+| 14,947 | 608 | **9.52** | 371/944 = 39% |
+| 14,598 | 375 | 14.12 | — |
+| 14,302 (128K ctx era) | 838 | **9.41** | 508/1,316 = 39% |
+| 15,065 (128K ctx era) | 307 | **9.03** | — |
+| 15,749 (128K ctx era) | 1,227 | **9.27** | — |
+| 1-token prompt (full cache hit, 16,071 tok resident) | 1,323 | **9.33** | 786/2,144 = 37% |
+
+Grouped: paired decode at prompt ≥ 8,000 tokens → median **10.8 tok/s (64K era)** / **9.3 tok/s (128K era)**. Most long generations in the log are single-digit. Two compounding reasons:
+
+1. **KV reads grow with position.** The 16.25 tok/s benchmark decodes at position ≈ 0 (12-token prompt). At position ~15K, each step additionally streams the (aliased, q8_0) KV and pays full attention over the prefix — and note the 1-token-prompt row: prompt *eval* was cached, but total resident context was 16K and decode was still 9.33 tok/s. Decode speed tracks **total context present**, not freshly processed tokens.
+2. **MTP acceptance drops on agentic text.** Benchmark essay prose: ~47% acceptance (82/176). Agent/tool-structured output in the log: **28–39%**, mean accepted length 2.1–2.6 vs ~3.1. Lower acceptance = more wasted draft+verify work per accepted token, directly eating the +49% MTP gain. Overall log acceptance: 45.6% (64K era), 42.6% (128K era), with 6/43 tasks at **0%** in the old era.
+
+Context size (64K vs 128K allocation) is **not** the cause — the 128K-era long-context rows are just as slow. It is position, not allocation.
+
+### 3.2 The short-answer artifact (secondary cause)
+
+llama.cpp's per-request `eval time` divides wall time by tokens generated. For 2-token generations the log repeatedly shows **5.08–5.59 tok/s** (e.g. task 14: 18-token prompt → 2 tokens at 5.53 tok/s) — fixed graph-launch/draft-verify overhead amortized over almost nothing. Any UI that averages or displays the last request's rate will show single digits after a short answer like a MOSFET explanation (~50 tokens: the task-2 row above is exactly this shape, at 8.13 tok/s including warmup overheads).
+
+### 3.3 Era effect (minor)
+
+The session ran under the earlier config (64K ctx, `-ub 512`, several restarts visible in the log before the 131072 settings were adopted). That config's benchmark decode was the same 16.25 tok/s at short position, so the era explains little — but ub 512 additionally caps image-token budget and the early restarts show MTP at 0% acceptance on some short tasks.
+
+**Conclusion:** the user-visible single-digit rate was genuine decode throughput *at agentic-relevant context lengths*, not a degraded engine. Benchmarks measured at position ~0 overstate agentic decode by ~1.7×. Judge the engine by task wall-time, not by the instantaneous tok/s readout after short replies.
+
+---
+
+## 4. Swift Qwen 3.8 27B (IQ3_XXS) — fits on paper, hits the dequant wall
+
+Same harness, port 8010, `-ctk q8_0 -ctv q8_0`, ub 512 (no vision projector exists for this build).
+
+| Config | Ctx | GPU MiB | Prefill tok/s | Decode tok/s | Notes |
+|---|---:|---:|---:|---:|---|
+| Base | 16K | 11,369 | 34.6 → 37.3 | 4.41–4.57 | 256- and 512-token decodes agree |
+| Base | 32K | 11,987 | 34.4 → 37.1 | 4.31–4.47 | ~300 MiB from the 12,288 cap (**97.5% committed**) |
+| Base | 64K | — | — | — | ❌ **OOM**: `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` |
+| + MTP n-max 4 | 16K | 11,792 | 31.6 | **2.24** | 311/795 draft accepted (39%) — MTP **regresses** decode 2× |
+
+- **Decode is 4.5 tok/s = 10.44 GB × 4.5 ≈ 47 GB/s streamed — only ~39% of the 120 GB/s ceiling.** The model is not bandwidth-bound; it is **dequantization-bound** (§6). No flag combination fixes this on Metal.
+- Prefill 34–37 tok/s is flat 16K→32K: FFN dequant again, attention is a rounding error (4 KV heads, 17/65 layers full-attention).
+- Max viable context is **32K** (36.1 KiB/token of KV at q8_0 → 1.13 GiB; weights 9.72 GiB + buffers sit at 97.5% of the wired cap with a browser open). 16K is the safe setting.
+- No vision/audio server-side (no verified mmproj for this repo).
+
+### Head-to-head vs Gemma 4 12B on this machine
+
+| | Gemma 12B QAT-Q4_0 | Qwen 27B IQ3_XXS |
+|---|---|---|
+| Weights | 6.98 GB uniform Q4_0 | 10.44 GB mixed IQ zoo |
+| Max ctx in 16 GB | **128K** (10.4 GiB) | **32K** (12.0 GiB) |
+| Prefill (at max ctx) | **88 tok/s** | 34–37 tok/s |
+| Decode (at max ctx) | **16.0 tok/s w/ MTP** (10.9 w/o) | 4.5 tok/s (2.2 w/ MTP) |
+| Vision | ✅ | ❌ |
+
+---
+
+## 5. Gemma 4 12B on MLX (mlx-lm) — and what oMLX would/wouldn't change
+
+Model: `bambocher/gemma-4-12B-it-qat-mlx` (8.77 GB download: 7.90 GB main shards + 0.85 GB `model-mtp.safetensors`), MLX 0.32.5 + mlx-lm. Measured with `stream_generate` (temp 0), same prompts as §2.
+
+| Config | Prompt tok | Prefill tok/s | Decode tok/s | Peak mem |
+|---|---:|---:|---:|---:|
+| Short (warmup) | 2 | 4.1 (cold) | 11.7 (8 tok) | 7.92 GB |
+| Standard prefill | 1,989 | **87.9 / 88.1 → 88.0** | 11.0 (8 tok) | 9.23 GB |
+| Standard decode (essay, 256 tok ×2) | 12 | — | **10.09 / 10.07 → 10.08** | 9.23 GB |
+| + 8-bit KV cache (`kv_bits=8`) | 1,989 | 87.9 | 10.11 | 9.23 GB |
+| Long context prefill | 15,992 | 80.7 | (stopped at EOS, 2 tok) | 9.93 GB |
+| Long context decode @16K pos | 16,005 | 81.0 | **9.05** (128 tok) | 9.93 GB |
+
+vs llama.cpp (128K ctx): prefill 88.0 vs 88.1 — **a tie**. Decode 10.08 vs 15.98 with MTP (−37%), vs 10.87 without MTP (−7%). The small decode gap vs no-MTP llama.cpp is explained by the larger MLX weights (7.90 GB × 10.08 ≈ 80 GB/s effective — the same practical streaming ceiling). 8-bit KV changes nothing (±0.3%): at these lengths decode is weight-streaming-bound, not KV-bound.
+
+**Capability gaps (verified in the loaded model tree): 0 vision tensors, 0 audio tensors, 0 MTP tensors.**
+
+- mlx_lm's `gemma4` text class silently drops the vision/audio towers of the Unified checkpoint. Vision would require the separate mlx-vlm stack (not benchmarked).
+- With `model-mtp.safetensors` present, both `mlx_lm.server` and `load()` fail: `ValueError: Received 48 parameters not in model: language_model.mtp.*`. The benchmark above ran with the MTP file moved aside. **mlx-lm has no integrated-MTP path for this checkpoint** — so the single biggest llama.cpp decode advantage (+49%) is unavailable.
+- Peak memory grew 9.23 → 9.93 GB from 2K→16K tokens (~50 KB/token slope). A linear extrapolation puts 128K above the wired cap; MLX long-context at 128K was not tested and should not be assumed.
+
+**About oMLX specifically:** oMLX is a server product built *on* mlx-lm (same MLX kernels, plus continuous batching via mlx-lm's `BatchGenerator` and the tiered KV cache of §7). The oMLX binary itself was **not** installed or benchmarked here — the numbers above are upstream mlx-lm, which is what oMLX's per-token compute would execute. Expect: identical prefill/decode tok/s for a single request; differences only in (a) multi-request batching throughput, (b) prefix-restore latency from the SSD tier, (c) cold-start TTFT (reported 2–3× worse than plain mlx-lm in third-party reviews).
+
+---
+
+## 6. The dequantization penalty (why quant *type* beats quant *size*)
+
+Every quantized matmul on this GPU must **dequantize weights on the fly** — Apple GPUs have no integer tensor-core path for these formats, so each weight byte is expanded to FP32/BF16 inside the kernel before the FMA. That cost shows up in both phases, differently:
+
+### 6.1 Prefill is compute-bound (~45% of FP32 peak)
+
+- Gemma prefill: ~88 tok/s × 2 × 11.9 B params ≈ **2.1 TFLOP/s** against an M4-GPU FP32 peak of roughly 4.5 TFLOPS. Weight streaming during prefill is trivial (weights reused across 1,024-token ubatches: ~0.6 GB/s at 88 tok/s), so this is pure compute: Q4_0 unpack + scale, non-power-of-two head_dim (3840/16 = 240, poor simdgroup shapes for FlashAttention), and q8_0 KV dequant inside the attention loop.
+- This explains the flat prefill-vs-length curve and why **mixed KV types are catastrophic**: q8_0/q4_0 or q8_0/f16 fall off the Metal FA fast path (33.6 / 42.2 tok/s). Identical K/V types are not a preference, they are a 2–2.6× cliff.
+- MLX's fused affine-quantized matmul pays the same toll — hence the exact prefill tie (88.0 vs 88.1) despite a totally different runtime. Both are stuck at the same dequant+FP32 ceiling.
+
+### 6.2 Decode is bandwidth-bound — unless dequant eats the margin (Qwen)
+
+- Decode reads every weight once per token, so the ceiling is `bandwidth ÷ weight_bytes`: Gemma 120 GB/s ÷ 6.96 GB ≈ 17 tok/s theoretical, 10.9 achieved without MTP (practical small-matmul streaming ≈ 76–80 GB/s). MTP verification amortizes one target pass over ~4 tokens → 16.0.
+- Qwen IQ3_XXS should stream at 120 ÷ 10.44 ≈ 11.5 tok/s ceiling, ~7–8 at the practical rate — but delivers **4.5**. The missing half is the **mixed-quant zoo**: 869 tensors across nine incompatible IQ/K formats, each matmul dispatching through different dequant paths (imatrix scales, IQ2/IQ3 codebooks, Q4_K/Q6_K outliers), with poor cache/code efficiency in llama.cpp's Metal kernels. Same effect, worse, with MTP: the IQ-quantized drafter adds latency per step while only 39% of its tokens are accepted → 2.24 tok/s.
+- **Lesson:** bpw is not the metric — *uniformity* is. Google's QAT-Q4_0 (one kernel shape, trained for the format) extracts ~2× the decode throughput of a nominally-similar-bpw post-hoc imatrix mix (IQ3_XXS) on the same silicon. Choosing a quant for file size alone, without a uniform fast kernel path on Metal, can cost more than picking the next size up. (Conversely, a Q4_K_M Qwen at ~5.6 bpw would be ~19 GB — it simply doesn't fit in 16 GB.)
+
+---
+
+## 7. oMLX SSD streaming: bigger *context*, not bigger *models*
+
+oMLX's headline feature is a **two-tier KV cache** (per its README): hot blocks stay in RAM; when the hot tier fills, blocks are offloaded to SSD as safetensors files and restored on a later matching-prefix request — even after a server restart. That is genuinely useful for agentic workloads that re-send a long prefix every turn (restore-from-NVMe in ~1–3 s vs 30–90 s of recompute prefill).
+
+What it does **not** do is run models larger than unified memory:
+
+- **Weights never spill.** Only KV-cache blocks (attention state for already-processed tokens) move to disk; model weights must fit in RAM in full. Multiple independent reviews state this explicitly: *"SSD caching does not mean running models larger than your unified memory. The model weights still load into RAM in full — only the KV cache spills to disk"* (runaihome.com, oMLX review FAQ: "Does oMLX let me run models bigger than my Mac's RAM? No."); *"The SSD tier does not let you run a larger model than your unified memory supports. Model weights still have to fit in RAM in full"* (contracollective.com). The tiered-KV design itself is documented the same way in the [jundot/omlx](https://github.com/jundot/omlx) README.
+- Some marketing coverage gets this wrong (e.g. Stork.AI claims oMLX "run[s] significantly larger models than a Mac's physical RAM would typically permit") — that conflates *effective cache size* with *model size*.
+- **Why weights can't practically stream on Apple Silicon here:** decode re-reads *all* weights every token. At ~80 GB/s effective streaming, a 7.9 GB model needs its weights resident in the unified pool the GPU reads at full bandwidth; paging them from SSD (~3–7 GB/s sequential from NVMe) would cap decode at well under 1 tok/s even before latency. (Desktop-GPU engines that stream cold MoE experts from disk are a different architecture — they exploit expert sparsity, which dense Gemma/Qwen don't have.)
+- **What the SSD tier buys on this machine:** llama.cpp already holds Gemma's 128K q8_0 KV in ~1.9–2.6 GiB of RAM, so KV capacity is not our binding constraint — weights + activation buffers are. oMLX tiering would solve a problem we don't have, while giving up MTP/vision (§5) and the proven 128K fit. It *would* be interesting for workloads that (a) re-send identical 30K+ prefixes across restarts, or (b) serve many concurrent sessions — but neither changes tok/s for a single request, and neither rescues the 27B's dequant wall or its 32K ceiling (both are weight-side limits, §4/§6).
+
+---
+
+## 8. Recommendations
+
+1. **Production: stay on llama.cpp Gemma 4 12B** — originally with the §2 flags (128K ctx × 1 slot); **superseded 2026-12-10** by the unified 2-slot configuration in §8A.2/§8A.5 (shared 131072 pool, 65536/slot, q8_0/q8_0, ub 1024, MTP n-max 4, cache-ram 1024). It is Pareto-optimal on this hardware: fastest prefill tie, fastest decode, 4× the context of the alternatives, vision + MTP working — provided background plugins are kept off the local engine (§8A.3).
+2. **Set expectations for agentic use:** ~9–10 tok/s decode at 14K+ positions, ~16 tok/s only near position 0. Short replies will *display* ~5 tok/s due to fixed overheads — judge sessions by wall-clock, not the readout.
+3. **Qwen 27B IQ3_XXS: keep off, or cap at 32K ctx with MTP off** if a specific task needs it. Expect 4.5 tok/s; never MTP.
+4. **Do not migrate to MLX/oMLX for speed or model-size reasons.** Revisit oMLX only for its SSD prefix persistence / continuous batching, and benchmark that restore path separately. Note mlx-lm currently cannot use this checkpoint's MTP or vision towers at all.
+5. **Quantization guidance for future models on Metal:** prefer uniform, kernel-friendly formats (Q4_0-class, QAT when available) over mixed imatrix soups at similar bpw; keep K/V cache types identical; keep ubatch ≥ 1024 if vision is used.
+
+## 8A. Addendum (2026-12-10) — parallel sessions, unified KV, the opencode-mem incident, long-context prefill
+
+Production changed after §2 was written: OpenCode and little-coder both needed Gemma concurrently, a phantom workload appeared on the server, and long-context prefill data accumulated. All numbers below are from the production server log (`~/.llama/logs/gemma12b.log`, per-task `print_timing` blocks), the OpenCode DB (`session_message` turn timestamps/tokens), and `~/.opencode-mem/opencode-mem.log`. Task→session attribution is by slot params signature (`repeat_penalty 1.1` = OpenCode body defaults) and prompt-shape matching, as in §3.
+
+### 8A.1 Two parallel slots, non-unified: slot-affinity loss and prefill-starves-decode
+
+Raising slots from 1 to 2 with isolated per-slot KV (`--parallel 2 --ctx-size 131072`, no `--kv-unified`) created two failure modes that a single slot does not have:
+
+1. **Slot-affinity loss → cache=0 full re-prefills.** The server assigns a new task to a free slot (LRU / longest-common-prefix heuristic). If the slot holding a session's 15K prefix is busy, the continuation starts on the other slot with **zero** cached tokens and re-prefills everything. Measured case (task 173, the post-search continuation of the "car price" session): 15,120-token prompt, `cache=0`, prefill 193.3 s — versus 365 new tokens when the prefix was resident on its home slot (task 175: input 365 + cache-read 14,952). Restarting the server has the same effect: post-restart first turns measured 13.7–15.8K-token cache=0 prefills of 178–220 s (tasks 0/4/22).
+2. **A long prefill on one slot starves decode on the other, almost to zero.** llama.cpp's scheduler feeds 1024-token prompt ubatches ahead of the other slot's decode token, so a decoding slot advances ~1 token per prefill ubatch (~13 s). Measured: task 173 after its prefill generated 413→422 tokens over ~74 s (`tg` 2.56→1.79 tok/s, `tg_3s` 0.07 tok/s) while slot 1 prefilled 13,671 tokens in 190.7 s at 77 tok/s; task 175 similarly decoded at 5.3 tok/s (321 tok / 60.1 s) with prompt eval collapsed to 9.1 tok/s (365 tok / 40.1 s) under the other slot's prefill. Aggregate prefill throughput is conserved (~80–95 tok/s across both slots, §6.1 compute bound) — parallelism adds no prefill capacity, only this interleaving harm. User-visible effect: multi-minute "stuck" turns with no streamed tokens (the decode that *is* happening is hidden reasoning, §3).
+
+Session-level cost in the incident case: turns of 236 s (seq 19), 481 s (seq 28, input 15,742 cache-read 0, output 485) and 370 s (seq 44, input 16,000 cache-read 0) on the car session, versus ~4 s incremental prefill when the prefix was resident.
+
+### 8A.2 Unified KV pool: implementation and verification
+
+Fix adopted 2026-12-10 (loader `~/.llama/serve-gemma12b.sh`, still `--parallel 2`):
+
+```
+--ctx-size 131072 --parallel 2 --kv-unified --kv-unified-per-slot 65536 --cache-ram 1024
+```
+
+- `--ctx-size` is now the **shared pool total** (131,072 tokens); `--kv-unified-per-slot 65536` caps each slot. `/v1/models` and `/slots` therefore still report `n_ctx 65536`, matching the client configs (OpenCode limit and little-coder `contextWindow` both 65536). The pool is one physical KV allocation (~1.9 GiB at q8_0 for 128K tokens), so per-slot memory cost is unchanged from §2.
+- `--cache-ram 1024` bounds the idle-slot prompt cache (llama.cpp default 8192 MiB — too much on a 16 GB machine sharing memory with a browser). Evicted slot prefixes are retained in RAM (bounded) instead of being recomputed.
+- Verified after restart: log `kv_unified='true'`, `n_slots=2`, `n_ctx_slot=65536`; GPU in-use **10,268–10,286 MiB** of the 12,288 MiB wired cap; the smart-Q4_0 MTP drafter loads and accepts under unified KV (recent completed tasks: 0.46 task 231, 0.556 tasks 229/230, 0.62 task 36).
+- Cache behaviour after the fix: prefixes survive slot hops — e.g. cache 13,872 / 15,168 tokens (task 231), 17,896 cached on a 26,088-token prompt (later car-session turn; DB `cache_read 17,896`). Incremental turns return to 5-token or ~1K-token prompt evals (tasks 228/229: 5 tok; task 230: 827 tok but at the long-context rate, §8A.4).
+- Caveats: (a) a *new* session's first full prefill still costs ~170–215 s (§8A.4) and can still starve the other slot's decode while it runs; (b) restarting the server wipes the pool + prompt cache, so restart only in a genuinely idle window — the 2026-12-10 restarts each cost both live sessions a full re-prefill.
+
+### 8A.3 The opencode-mem incident: a phantom 16K workload on the local engine
+
+**Symptom:** one slot continuously busy with a 16,142-token, cache=0 prompt that belonged to no user session (no matching row in the OpenCode DB; an ephemeral generation session), starving real turns (§8A.1).
+
+**Root cause:** `opencode-mem` was configured with `opencodeProvider: "llamacpp"`, `opencodeModel: "inherit"`, `autoCaptureEnabled: true` (`~/.config/opencode/opencode-mem.jsonc`). On every session-idle event the plugin spawns an internal generation session and sends a full structured-output summarization prompt to the **local Gemma**. Gemma loops on the forced JSON schema (the plugin's own error hint says as much), so each attempt burned a full 16K prefill — task 648: prompt eval 215.2 s / 16,000 tok at 74.4 tok/s — then hit the plugin's 180 s structured-output timeout, retried up to 3 attempts (mem-log final errors 13:30:51, 13:39:58, 13:49:05; warnings at 13:33:51, 13:36:54, 13:42:58, 13:46:00), and — critically — **the server-side generation was not cancelled when the plugin gave up** (llama.cpp's slot-cancel API returned 404: it is gated on `--slot-save-path`, which the loader does not set). Orphaned decodes kept the slot for minutes after the plugin had moved on, and retries respawned the workload. `userProfileAnalysisInterval: 10` added occasional smaller calls (~5,627 tok, ~12 s) on the same provider.
+
+**Fix:** `autoCaptureEnabled: false` (backup `opencode-mem.jsonc.bak-20261210-135622`), effective on OpenCode restart. Verified post-restart: mem log shows only `internal capture session check … matched: false` lines (14:01:16 car session, 14:03:17), no capture generations; the plugin itself still runs (recall/profile hooks, embedding model lines). If memory capture is wanted, point mem's provider/model at a **cloud** model — never the resident local engine. Detection recipe for next time: slot busy + no DB session + mem log `Auto-capture` warnings; signature-check via `/slots` params.
+
+### 8A.4 Prefill is not flat at long context (llama.cpp)
+
+§2's flat-prefill curve was measured on short prompts (≤4K) plus one 16K MLX point. Production logs at 15K+ positions refine it:
+
+| Scenario (llama.cpp, q8_0 KV) | Tokens | Rate | Source |
+|---|---:|---:|---|
+| Short-prompt bench (~0 position, §2) | 2,005 | 88 tok/s | §2 sweep |
+| Full cache-miss prefill, 15–16K prompt (average) | 14.7–16.0K | 74–80 tok/s, 170–215 s total | tasks 648 (16,000 tok / 215.2 s = 74.4), 22 (14,759 / 183.1 s = 80.6), 173 (14,695 / 193.3 s = 76.0), 183 (14,695 / 190.7 s = 77.0) |
+| ↳ instantaneous rate *during* a long prefill | 8,192 → 14,695 tok processed | 94.9 → 76.0 tok/s (decaying) | task 173 progress lines |
+| **Incremental** prefill at 15K position (prefix cached, new tokens only) | 827–999 | **62–68 tok/s** | task 36 (943 tok / 13.9 s = 67.9), task 230 (827 / 13.1 s = 63.4), task 231 (999 / 16.0 s = 62.4) |
+| Incremental prefill while other slot prefills | 365 | **9.1 tok/s** | task 175 (365 tok / 40.1 s) |
+| Decode at 15K position (context, for TTFT math) | — | 5.0–7.4 tok/s both slots busy; ~9 solo (§3) | tasks 22/36/229/230/648 |
+
+Interpretation: each new token attends over the whole prefix, so incremental prefill carries an O(prefix) attention term on top of the position-independent FFN cost — worth ~25% by 15K tokens, growing with position. Full-prompt averages look flatter only because early chunks run at low position. Practical consequence for TTFT: at a 26K-token session prompt with ~8K uncached tokens, first-token latency is ~110–130 s of prefill *before* any reasoning decode — prompt growth, not contention, becomes the dominant TTFT term. (This does not rescue the §6 conclusion that prefill is compute-bound; it adds the attention term the short-prompt sweep couldn't see.)
+
+### 8A.5 Operational recommendations (supersede §8 item 1)
+
+1. **Production loader:** the unified configuration in §8A.2. Restart only when both slots are idle — a restart costs every live session a 170–215 s cache-miss re-prefill.
+2. **One Gemma session at a time where possible.** A second OpenCode session is another 13–16K first prefill plus contention; little-coder + one OpenCode session is the intended concurrency the unified pool serves.
+3. **Never point opencode-mem (capture or profile-learning) at the local engine.** Use a cloud provider/model for mem, or leave `autoCaptureEnabled: false` (§8A.3).
+4. **Watch prompt growth.** The car session reached 26–33K prompt tokens; TTFT scales with uncached tokens + reasoning at ~6 tok/s. Compact or start fresh sessions for quick questions; use a low/no-reasoning variant for latency-sensitive asks.
+5. **Diagnose by phase, not by spinner:** `/slots` (`processed` vs `cache` vs decode `n_gen` in the log) distinguishes queueing, prefill, and hidden-reasoning decode — the three states all look identical in the UI (§3, §8A.1).
+
+## 9. Caveats
+
+- Single machine, batch-1, greedy decoding; all figures are medians of 2 runs unless the log provides a distribution.
+- `peak_memory` (MLX allocator) and ioreg GPU MiB are different metrics; cross-runtime memory comparisons are approximate.
+- Token counts differ slightly by tokenizer (2,005 GGUF vs 1,989 MLX for the same filler prompt).
+- The oMLX *binary* was not benchmarked; §5/§7 extrapolate from mlx-lm (its engine) + published oMLX documentation/reviews.
+- Log-based session analysis (§3) covers 59 timed request pairs; prompt text is not recorded by llama-server, so individual sessions are matched by shape (prompt size, generation length, position), not by content.
+- §8A data is production-log telemetry (2026-12-10), not a controlled sweep: long-context prefill/decode rates are quoted with their slot/cache state because contention (other slot prefilling, mem captures) moves them by up to an order of magnitude; task→session matching uses slot-params signatures and DB timestamps as in §3.
+
+## Appendix — artifacts
+
+- Sweep dir: `/private/var/folders/r8/v_82j38n57q1h93yjmcwb8bh0000gn/T/opencode/sweep/` (`results.txt`…`results5.txt`, `results_mlx.txt`, `results_mlx2.txt`, `results_mlx_longdec.txt`, `bench_one.py`, `bench_mlx.py`)
+- MLX model copy (8.2 GB): `…/sweep/gemma4-12b-qat-mlx/` — note this is in a temp directory macOS may purge; move it to keep it. `model-mtp.safetensors` name restored after benchmarking (mlx-lm refuses to start with it present under that name).
+- Engines: `~/.llama/serve-gemma12b.sh` (:8008), `~/.llama/serve-qwen27b.sh` (:8090); logs in `~/.llama/logs/`.
+
+## Sources (oMLX SSD-tier claims, §7)
+
+- oMLX project README (two-tier hot RAM / cold SSD KV, safetensors blocks, restore after restart): https://github.com/jundot/omlx
+- "Hot RAM, Cold SSD: How oMLX's Tiered KV Cache Makes an 8 GB Mac Act Bigger" — https://www.hellodk.io/omlx-tiered-ssd-cache
+- "oMLX on Apple Silicon in 2026" (FAQ: weights must fit in unified memory in full): https://runaihome.com/blog/omlx-apple-silicon-llm-inference-review-2026
+- "oMLX on Apple Silicon: What the SSD KV Cache Actually Buys Coding Agents" (same correction): https://contracollective.com/blog/omlx-apple-silicon-ssd-kv-cache-local-inference-2026

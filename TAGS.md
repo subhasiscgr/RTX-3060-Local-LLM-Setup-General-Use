@@ -47,6 +47,8 @@ file for a task.
 | `loop-prevention` | Research ledger, fingerprinting, blocked retries, sampler guards. |
 | `boot` | Firmware chain, rEFInd, nvunlock unlocker, BootOrder. |
 | `gpu` | CUDA / NVIDIA driver / sm_86 / VFIO passthrough topics. |
+| `metal` | Apple GPU / Metal kernels, wired-memory cap, dequantization paths. |
+| `mlx` | MLX / mlx-lm / oMLX runtimes on Apple Silicon. |
 | `vm` | Virtualization for hardware the host cannot drive. |
 | `privilege-escalation` | pkexec/polkit rules and the ban on passwords in commands. |
 | `system-optimization` | Kernel/sysctl, storage, swap, service configuration. |
@@ -85,6 +87,7 @@ file for a task.
 |---|---|
 | `cachyos` | Reference host OS (i5-11400, 46–48 GB RAM, RTX 3060 12 GB, `/mnt/llm`). |
 | `gtx970-vm` | GTX 970 VFIO guest with Sharp-MiniCPM5-2B. |
+| `apple-silicon` | Apple M4 base, 16 GB unified memory (`Mac16,10`) — the budget-Mac reference host. |
 
 ---
 
@@ -100,7 +103,8 @@ file for a task.
 | `llmsetup-agent-prompts.md` | verbatim, appendix | agents, skills, memory, loop-prevention, privilege-escalation, web-search, secrets | rebuild, configure, explain | current, historical |
 | `flash_next.md` | implementation-snapshot, measurement, decision-record | inference-engine, moe, model, quantization, gpu, client, boot, system-optimization | configure, operate, tune, explain | current |
 | `prefill.md` | measurement, decision-record | moe, dense, model, quantization, gpu, inference-engine | tune, explain | current, historical |
-| `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, inference-engine | explain, tune | not-installed, experiment, historical |
+| `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, metal, inference-engine | explain, tune | not-installed, experiment, historical |
+| `mac_bench.md` | measurement, decision-record | inference-engine, dense, model, quantization, metal, mlx, gpu, memory | tune, explain, troubleshoot, configure | current, experiment |
 | `minicpm.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current |
 | `small_model_failure.md` | measurement, decision-record, appendix | dense, model, agents, inference-engine | explain, tune, troubleshoot | current |
 | `nvunlock_freeze.md` | incident-report, measurement | boot, gpu, system-optimization, inference-engine, model | troubleshoot, explain | historical, warning |
@@ -113,7 +117,10 @@ file for a task.
 - **`rebuild`** → `llmsetup-onepage.md`, then `llmsetup-current.md`.
 - **`restore`** → `llmsetup-custom-code.md` (inventory maps artifact → live path → hash).
 - **`verbatim` / `agents` / `skills`** → `llmsetup-agent-prompts.md`.
-- **`tune` / `quantization` / `context`** → `flash_next.md`, `prefill.md`, `unsloth.md`.
+- **`tune` / `quantization` / `context`** → `flash_next.md`, `prefill.md`, `unsloth.md`;
+  on Apple Silicon also `mac_bench.md`.
+- **`apple-silicon` / `metal` / `mlx`** → `mac_bench.md` (full M4/16 GB benchmarks);
+  `qwen27b.md` Apple Silicon brief for the 27B artifact specifically.
 - **`boot` / `warning` / `troubleshoot`** → `nvunlock_freeze.md`, and §7 of
   `llmsetup-current.md`.
 - **`vm` / `gtx970-vm`** → `minicpm.md`.

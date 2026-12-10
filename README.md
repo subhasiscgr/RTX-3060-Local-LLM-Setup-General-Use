@@ -30,6 +30,7 @@ The files do not all carry the same weight. When they disagree, use this order:
 | Exact live configuration of the 125B MoE engine | [`flash_next.md`](flash_next.md) |
 | Why the context/expert-cache decisions were made | [`prefill.md`](prefill.md) |
 | Artifact/quality details for the 27B test model | [`qwen27b.md`](qwen27b.md) |
+| Local LLM on budget Apple Silicon (M4, 16 GB unified) | [`mac_bench.md`](mac_bench.md) |
 | The GTX 970 VM appliance | [`minicpm.md`](minicpm.md) |
 | Small-model failure analysis (MiniCPM5-2B selection evidence) | [`small_model_failure.md`](small_model_failure.md) |
 | The 2026-11-16 freeze and boot-loader incident | [`nvunlock_freeze.md`](nvunlock_freeze.md) |
@@ -66,7 +67,8 @@ up why a design choice was made.
 minimum verification. It explicitly defers to `llmsetup-current.md`.
 
 **Contents:** system summary; research guards; the agent step-cap warning; 13-step build
-order; minimum verification checks; configuration surface; out-of-scope note.
+order; minimum verification checks; configuration surface; a cross-platform note pointing
+to `mac_bench.md` for budget Apple Silicon; out-of-scope note.
 
 **Use it when:** you need the sequence and the acceptance checks, not the reasoning.
 
@@ -131,7 +133,8 @@ Records the rule that engine-level optimisation does not change cold-prefill mat
 **Contents:** the bytes-moved rule (prompt tokens × layers × experts touched × bytes per
 expert that miss VRAM); the three real levers (resident experts, bytes per expert, context
 size); the keep/remove decision; measurements for Qwen3.6-35B-A3B, Inkling-2-Mini, Qwen3.8-27B
-on the hand-rolled llama.cpp build, llamAmpere, and a Mac Mini note; rules of thumb.
+on the hand-rolled llama.cpp build, llamAmpere, and a Mac Mini note (untested when written;
+measured follow-up in `mac_bench.md`); rules of thumb.
 
 **Use it when:** choosing a context size or quant, or asking why a model was removed.
 
@@ -142,10 +145,12 @@ on the hand-rolled llama.cpp build, llamAmpere, and a Mac Mini note; rules of th
 `~/Downloads`. General speed/context findings were moved to `prefill.md`.
 
 **Contents:** GGUF artifact table and architecture notes (`qwen35` identifier, hybrid
-attention, MTP head); host/engine; quality harness and 7/7 results in both modes; status;
-Ternary Bonsai 2.5 observation.
+attention, MTP head); host/engine; quality harness and 7/7 results in both modes; a brief
+Apple Silicon section (same artifact on an M4 16 GB: 4.5 tok/s decode, 32K cap, MTP
+regression — see `mac_bench.md`); status; Ternary Bonsai 2.5 observation.
 
-**Use it when:** evaluating that artifact or reproducing its quality test.
+**Use it when:** evaluating that artifact or reproducing its quality test, or checking why
+its PC speeds must not be extrapolated to a 16 GB Mac.
 
 ### 8. `minicpm.md` — GTX 970 VFIO VM appliance (Sharp-MiniCPM5-2B)
 
@@ -207,6 +212,33 @@ example of `UD-Q4_K_XL`; distinctions and references.
 
 **Use it when:** decoding a quant name or choosing between quant families.
 
+### 12. `mac_bench.md` — Apple Silicon (M4, 16 GB) local-LLM benchmarks
+
+**Purpose / utility:** measured evidence for running local LLMs on a budget Apple machine —
+an M4 base (`Mac16,10`) with 16 GB unified memory and the GPU wired cap raised to
+12,288 MiB. Its central lesson: **budget Apple hardware is far less forgiving than budget
+PC hardware** for local LLM inference. The PC reference host (RTX 3060 12 GB, 46 GiB RAM)
+tolerates the mixed-quant Swift Qwen 27B IQ3_XXS at 31.9 tok/s decode (MTP on, 16K); the
+16 GB M4, with one shared pool and a hard wired cap, runs the same artifact at 4.5 tok/s,
+caps it at 32K context, and OOMs at 64K.
+
+**Contents:** methodology and models under test; Gemma 4 12B QAT-Q4_0 config sweep on
+llama.cpp (production winner: 88–89 tok/s prefill, 16.0–16.3 tok/s short-context decode
+with MTP, 128K context, vision) including the mixed-K/V-type FlashAttention cliff and the
+unified-KV-pool fix for two parallel slots; the long-position effect (~9 tok/s at ~15K
+agentic positions vs 16 tok/s at position 0); Swift Qwen 3.8 27B IQ3_XXS hitting a Metal
+dequantization wall (4.5 tok/s, MTP regressing to 2.24 tok/s); MLX/mlx-lm tying prefill
+but losing decode/MTP/vision, and why oMLX's SSD tier spills KV cache, not weights;
+the dequantization-penalty analysis (quant uniformity beats file size on Metal); and the
+2026-12-10 addendum (slot-affinity/prefill-starves-decode, unified KV verification, the
+opencode-mem phantom-workload incident, non-flat long-context prefill).
+
+**Use it when:** choosing a model/quant/runtime for a 16 GB Mac, setting
+`iogpu.wired_limit_mb` and context expectations there, or judging why budget Apple
+Silicon needs kernel-friendly uniform quants where a budget PC does not. A short Qwen-27B
+brief is in [`qwen27b.md`](qwen27b.md); the authoritative prefill/context context for the
+PC remains `prefill.md`.
+
 ---
 
 ## Conventions used across the set
@@ -214,7 +246,10 @@ example of `UD-Q4_K_XL`; distinctions and references.
 - **Authority markers:** the manifest's `[inferred]` tag marks conclusions rather than
   observations. Appendices carry capture dates and re-verification history.
 - **Portability:** reference hardware is i5-11400 / 46–48 GB RAM / RTX 3060 12 GB (sm_86) /
-  CachyOS, with a dedicated NVMe at `/mnt/llm`. These are reference values, not requirements.
+  CachyOS, with a dedicated NVMe at `/mnt/llm`; `mac_bench.md` adds a second reference host
+  (M4 base, 16 GB unified memory). These are reference values, not requirements — and
+  performance/quant choices do not transfer between the PC and the 16 GB Mac (see the
+  `mac_bench.md` conclusion above).
 - **Secrets:** credentials are referenced as `{file:~/.config/opencode/secrets/<name>}` with
   mode-600 files; no key or password values appear in this documentation.
 - **Architecture invariants:** exactly one generation engine resident; model identity is a
@@ -234,6 +269,8 @@ example of `UD-Q4_K_XL`; distinctions and references.
 - **Rebuild the stack:** `llmsetup-onepage.md` → `llmsetup-current.md` →
   `llmsetup-custom-code.md` → `llmsetup-agent-prompts.md`.
 - **Understand the main model's tuning:** `flash_next.md` → `prefill.md` → `unsloth.md`.
+- **Evaluate a budget Apple target:** `mac_bench.md` → `qwen27b.md` (Apple Silicon brief)
+  → `unsloth.md` (quant uniformity).
 - **Restore a custom tool:** find it in the `llmsetup-custom-code.md` inventory, copy the
   archived source, then verify against the recorded SHA-256.
 - **Investigate a crash or boot problem:** `llmsetup-current.md` §7 → `nvunlock_freeze.md`.

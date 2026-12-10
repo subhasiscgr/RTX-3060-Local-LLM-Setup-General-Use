@@ -123,6 +123,9 @@ Rules the diagram encodes:
 - **One embedding path is in scope here**: the memory plugin's in-process Transformers.js
   embedder (`nomic-embed-text-v1`, 768-d). Web search has no embedding or reranking step;
   any other embedding path belongs to the separately documented pipeline.
+- **Memory's chat model is not the session's model.** Capture and profile learning call a
+  dedicated OpenAI-compatible endpoint (here an on-demand VM, §4.10.3–4.10.4), so a session's
+  provider choice never causes a model switch and a removed provider id cannot break memory.
 - **Research integrity is enforced outside the model.** A browser fetch fallback handles
   bot-blocked pages, and a ledger plugin compares result fingerprints across turns so a
   reworded query cannot masquerade as new evidence.
@@ -328,6 +331,7 @@ Model pairing used here:
   - vs agentionai's Gyro-M: same size; scores 2% better; 25% less reasoning; finishes in 21% less total tokens and 15% fewer turns; 2% less errors
 - **Safeguards:** NOT the abliterated variant — retains original safeguards for agentic tasks
 - **Download:** 3 shards (~92 GiB total) + mmproj-F16.gguf (~904 MB)
+- **Shard layout (critical):** Zacaj publishes `Swift-Qwen3.8-Flash-Next-Gyro-M-TQ2_0-00001/2/3-of-00003.gguf`. Strata's catalog (`setup.py:557`) expects a single `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf` with `"shards": 1`. Do **not** keep the non-sharded alias in the model folder — Strata's `gguf_dir_shards()` will match it, treat the model as one file, and the engine will error: "is shard 1 of 3 but opened as a whole model." Keep only the three shard files (`Qwen3.8-Flash-Next-Gyro-M-TQ2_0-0000{1,2,3}-of-00003.gguf`). The pack builder (`iq_pack.py --compat-bf16`) and Strata's setup correctly consume the 3-shard chain when the alias is absent.
 
 Why these choices (historical): the 35B's larger quant variant required a different engine and more
 RAM/VRAM than available; the selected one is in the engine's official support matrix. The
@@ -437,6 +441,48 @@ llama-server \
   --alias <model-id> \
   --host 127.0.0.1 --port <API_PORT2> --no-ui
 ```
+
+**qfn/strata MoE engine — concrete launch config (Gyro-M, 128K context, :8085).** The script-driven path bypasses the generic MoE JSON template; Strata's `setup.py` writes `~/.local/state/strata/launch/gyro-m-128k.json` with these effective args:
+
+```jsonc
+{
+  "exe": "component:strata-engine",
+  "args": [
+    "--pack",          "/mnt/llm/strata-data/packs/gyro-gyro-m",
+    "--native",        "/mnt/llm/strata-data/models/Gyro-M/Qwen3.8-Flash-Next-Gyro-M-TQ2_0-00001-of-00003.gguf",
+    "--expert-profile", "/home/subhasis/.local/share/strata/terminal/0.1.61/data/expert-profile.bin",
+    "--expert-cache",   "auto",
+    "--prefill",        "auto",
+    "--spec",           "4",
+    "--max-context",    "131072",
+    "--kv",             "int8",
+    "--kv-resident",    "32768",
+    "--vision",
+    "--conversation-cache-mib", "4096",
+    "--conversation-cache-slots", "2"
+  ],
+  "cwd": "/home/subhasis/.local/share/strata/terminal/0.1.61",
+  "tokenizer": "/mnt/llm/strata-data/packs/gyro-gyro-m/tokenizer",
+  "model_name": "qwen3.8-flash-next-gyro-gyro-m",
+  "port": 8085,
+  "vision": {
+    "exe": "/home/subhasis/.local/share/strata/components/engine/0.1.66-linux-x86_64-cuda-cuda13/strata-vision",
+    "mmproj": "/mnt/llm/strata-data/models/Gyro-M/mmproj-F16.gguf",
+    "model": "/mnt/llm/strata-data/models/Gyro-M/Qwen3.8-Flash-Next-Gyro-M-TQ2_0-00001-of-00003.gguf",
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 6
+  }
+}
+```
+
+Key differences from the generic MoE template:
+- **`--native` is the FIRST SHARD** (`-00001-of-00003.gguf`), not a single file. Strata's setup writes this when the model folder has exactly the three shard files (no alias).
+- **No `--ple-gguf`** — Strata's setup omits it for >2 shards (`setup.py:12251–12253`); the engine locates the PLE table from shard 1.
+- **`--kv int8` + `--kv-resident 32768`** — streams K/V to pinned host RAM, keeping the expert arena resident.
+- **`--spec 4`** — suffix speculative decoding (~35 tok/s vs 24 without, 60–70 % acceptance). MTP is off (`--drafting off --mtp off`).
+- **Vision on CPU** (`"gpu": false`) — the 12 GB RTX 3060 has no VRAM headroom for the encoder.
+- **Launch via `/mnt/llm/run-gyro-m.sh`** — wraps the pkexec + clean-room namespace (`strata-namespace`), sets `STRATA_HC_Q8_TC=0`, `STRATA_HC_Q8_BF16TC=0`, `STRATA_ROUTE_TAIL_SKIP=7` via `/usr/bin/env` inside the wrapper (see Failure modes).
 
 Design notes:
 
@@ -674,8 +720,12 @@ when the wrapper is bypassed or the process is killed.
   few relevant memories plus a user profile, and registers a `memory` tool (`add`,
   `search`, `list`, `profile`, `forget`, `export`, `import`).
 - Storage: embedded libSQL/Turso under a dedicated data directory; vectors in shards.
-- **Provider inheritance:** auto-capture uses the *same* provider as the session
-  (`inherit`), never a fixed cloud provider, or every capture triggers a model switch.
+- **Do not run memory LLM work through the interactive session.** Provider inheritance
+  (`opencodeProvider` + `opencodeModel: "inherit"`) makes the plugin drive the running
+  client and start a transient session per capture. That is a second generation racing the
+  user's own turn on a `-np 1` server, and it fails outright whenever the configured provider
+  id is not in the host's provider list. Give memory its own OpenAI-compatible endpoint
+  instead (§4.10.3); inherit only when the session provider is already the cheap local one.
 - Increase the capture timeout (local models are slow).
 - Embeddings run in-process (Transformers.js, `nomic-embed-text-v1`, 768-d).
 - Auto-capture enabled; child-session capture disabled; recall filtered to relevant items.
@@ -763,6 +813,97 @@ when the wrapper is bypassed or the process is killed.
   transcript would fight over the same content. Upstream has also slowed development and points
   new setups at a different tool (a local proxy, "Sleev", covering OpenCode/Claude Code/Codex
   with the same ideas). DCP remains fully usable; the choice of replacement is a user decision.
+
+#### 4.10.3 Memory LLM channel: a dedicated endpoint, not the session provider
+
+- **Two independent roles.** The embedding model is mandatory on every path (every write
+  embeds with task `document`, every search with `query`; startup readiness is gated on the
+  embedder's warm-up). The chat model is needed only for capture, profile learning and
+  consolidation — and it must not be the interactive session's model.
+- **What `opencodeProvider` actually does.** It is not a wrapper: the plugin asks the running
+  client for a transient session with agent `opencode-mem-structured`, a step cap of 2, every
+  tool denied except the structured-output one, feeds it a schema prompt, then deletes the
+  session. A provider id that no longer exists produces
+  `opencode provider '<id>' is not connected` on every call — and because
+  `opencodeModel: "inherit"` also copies the provider from the *captured prompt*, capture keeps
+  working while prompt-less profile learning fails every idle. That asymmetry is the symptom
+  to recognise.
+- **Preferred shape.** Register the endpoint in the plugin config and select it as the memory
+  channel:
+
+  ```jsonc
+  {
+    "memoryProviders": {
+      "minicpm-vm": { "protocol": "openai-chat",
+                      "apiUrl": "http://127.0.0.1:8081/v1",
+                      "model": "/mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf" }
+    },
+    "memoryProvider": "minicpm-vm",
+    "memoryModel": "/mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf",
+    "memoryApiUrl": "http://127.0.0.1:8081/v1",
+    "memoryApiKey": "local-vm-no-auth",
+    "memoryExtraParams": { "chat_template_kwargs": { "enable_thinking": false } },
+    "autoCaptureProviderOrder": "external-first",
+    "autoCaptureIterationTimeout": 180000,
+    "opencodeProvider": "",
+    "opencodeModel": ""
+  }
+  ```
+
+- **Blank both `opencodeProvider` and `opencodeModel`, deliberately.** Every profile path
+  (analysis, dedup, conflict, description evolution, learning paths) is gated on
+  `if (CONFIG.opencodeProvider && CONFIG.opencodeModel)`. With a non-empty id each one tries
+  the client session first, logs a failure, then falls back — masking the dependency rather
+  than removing it. Emptying both sends all of them straight to the endpoint. Capture
+  readiness then reports `{ready: true, mode: "manual"}` and no startup warning fires.
+- **The endpoint must support forced tool calling.** Capture is one `save_memory` call with
+  `tool_choice: "required"`: `type` (≤64 B), `summary` (≤8 KB), ≤8 tags, temperature 0.3, input
+  capped at 131,072 bytes. It also needs long instruction-following (11 rules), output in the
+  conversation's language, and no thinking — a reasoning channel burns the step budget and can
+  make the model reject a required tool choice.
+- **Measured cost on a 2.5B `Q6_K`:** thinking off → ~21 s and 600 completion tokens for a
+  valid call; thinking on (template default) → ~40 s and 1,306 tokens. The switch is
+  `memoryExtraParams`, which is forwarded verbatim apart from `model`, `messages`, `tools`,
+  `tool_choice`, `temperature` and a few structural keys.
+- **The API key cannot be empty** even for a local server (the config validator rejects empty
+  and placeholder values). A literal such as `local-vm-no-auth` is fine; llama.cpp ignores the
+  header.
+- **`autoCaptureIterationTimeout` must exceed the slowest single call** — 180,000 ms here,
+  against the model call itself, not the whole capture. The adapter's own upstream proxy
+  timeout (300 s) is the hard ceiling behind it.
+- **Do not point the memory channel at a chat model just to avoid a service.** A chat model's
+  `/embeddings` output is meaningless, and changing the embedding model invalidates every
+  stored vector until a full re-embed (`POST /api/v2/migration/run {"strategy":"re-embed"}`).
+- **Known gaps.** Four auxiliary profile calls (dedup, conflict, learning paths, description
+  evolution) use a bare `fetch` to `memoryApiUrl + /chat/completions` with
+  `response_format: {"type":"json_object"}` and **no** `chat_template_kwargs`, so thinking is
+  on there — roughly 2× latency on judge-sized prompts. And on a `-np 1` server every capture
+  queues behind the user's turn and behind other captures.
+
+#### 4.10.4 On-demand VM endpoint for the memory model
+
+- A 2.5B model is small enough to keep off the main GPU budget: run it in a headless QEMU
+  guest with a dedicated passthrough GPU (`vfio-pci`, separate from the inference GPU), and
+  put a host adapter in front so the client sees a plain OpenAI endpoint.
+- **Adapter contract** (`llama-adapter.py`, user unit `llama-adapter.service`, `127.0.0.1:8081`
+  → guest `:8080`): on a request it binds the GPU if needed, boots the VM if it is not running
+  (`llama-vm.service`), waits for guest health, warms the model with
+  `chat_template_kwargs: {"enable_thinking": false}`, then proxies. Endpoints:
+  `/_adapter/status` (read-only — does not boot and does not reset the idle clock),
+  `/_adapter/start`, `/_adapter/release`. Chat requests are counted in flight; the idle monitor
+  only releases when nothing is in flight.
+- **Idle release is the only thing that gives the GPU back.** Here `LLAMA_ADAPTER_IDLE_S` is
+  **3600 s**. Too short and every capture after a pause pays GPU bind + guest boot (~90 s cold,
+  against a 180 s capture budget); too long and the passthrough GPU stays bound to vfio for
+  other work. `POST /_adapter/release` forces it.
+- **A service restart does not reboot the guest.** The adapter adopts an already-running VM,
+  so restarting `llama-adapter.service` to change its environment leaves the guest and the GPU
+  binding untouched — confirm `vm_running` is still true afterwards.
+- **Restart the client after any config edit** — the plugin reads the memory config at import,
+  so the running host keeps the old values until it reloads.
+- **Small-model fidelity is a real cost.** The same test capture paraphrased the model path it
+  saw in context (`MiniCPM5` → `MiniMCP5`, `Q6_K_XL` → `Q6-K_XL`). Expect imprecise
+  identifiers and numbers; treat stored summaries as leads, not quotes.
 
 > **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
 > is being rebuilt and will get its own Markdown file in this directory once it is workable.
@@ -1331,6 +1472,9 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
 | Dense engine running | No idle timer; stop on switch/exit | Process survives a killed TUI |
 | Interactive client exit | Stop service; unload polystrata, stop qfn, stop dense and Ollama models | Hidden work + held VRAM |
 | Session idle | Auto-capture memory summary | No durable memory |
+| Memory capture / profile learning | Route to the dedicated memory endpoint; never open a client session | A second generation racing the user's turn, and `provider not connected` on every idle |
+| Memory endpoint request | Adapter binds GPU, boots VM, warms model, then proxies; one slot means serial | Capture times out on a cold, un-warmed guest |
+| Memory endpoint idle | Release the VM and unbind the GPU after `LLAMA_ADAPTER_IDLE_S` (3600 s); `/_adapter/status` never resets the clock | GPU held bound to vfio indefinitely |
 | Two clients start together | Lock file + health wait + serialized routing | Duplicate servers / load race |
 | Same result set (2x) | Ledger injects a directive to change instrument | Reworded-query loop |
 | Same result set (3x) | Remove the repeating tool for one request | Unbounded search loop |
@@ -1423,6 +1567,21 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     upstream issue #551) and **no `resetOnCompaction`** — the fix preserves compression state
     across native compaction, preventing the "startId not available" failure.
 
+28. **Memory LLM channel is external, not the session.** With `opencodeProvider` and
+    `opencodeModel` empty, capture readiness reports `{ready: true, mode: "manual"}`, no
+    `no AI provider is configured` warning appears, a capture emits exactly one `save_memory`
+    call with valid argument types, the request body carries
+    `chat_template_kwargs: {"enable_thinking": false}` and receives an empty reasoning field,
+    and the profile-learning log line names the endpoint rather than a client session. No
+    `opencode provider '<id>' is not connected` appears in the memory log for a full idle cycle.
+29. **VM-backed memory endpoint lifecycle.** `GET /_adapter/status` reports
+    `idle_release_s: 3600`, `vm_running`, `guest_healthy`, and a read of it does not change
+    `idle_remaining_s`; a request after a release still answers inside the configured
+    iteration timeout (cold path includes GPU bind, boot and warm-up); `POST /_adapter/release`
+    returns the GPU and stops the guest. Editing `LLAMA_ADAPTER_IDLE_S` takes effect only after
+    `systemctl --user daemon-reload && systemctl --user restart llama-adapter.service`, and a
+    restart adopts a running guest instead of rebooting it — confirm `vm_running` stayed true.
+
 ---
 
 ## 7. Failure modes and lessons
@@ -1455,7 +1614,25 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   `MALLOC_TRIM_THRESHOLD_` can move but not eliminate. Take a snapshot with `opencode debug
   heap-dump` before attributing memory to plugins; require hours of samples before claiming
   "no leak" from a flat half-hour.
-- **Auto-capture on a cloud provider** → unwanted switching/cost; use provider inheritance.
+- **A provider id in a plugin config is a live dependency, not a label.** When the provider is
+  removed, the plugin keeps the stale id and fails per call — here `opencode provider
+  'polystrata' is not connected` at every idle, long after the provider was gone. Grep the
+  plugin config for provider ids whenever providers change.
+- **`inherit` hides that failure.** Capture still succeeded because the model id was inherited
+  from the captured prompt, while prompt-less profile learning failed every idle. Divergent
+  symptoms from one setting cost time; check both capture and profile paths.
+- **Thinking-on roughly doubles the cost of a structured call** (1,306 vs 600 completion
+  tokens, 40 s vs 21 s on the same prompt) and can make the model reject a required
+  `tool_choice`. Disable it at the template level for extraction work, and remember that
+  any code path which posts to `/chat/completions` directly — bypassing the plugin's
+  extra-params plumbing — gets thinking back on.
+- **An idle-release timer is part of the API contract.** A 300 s release against a ~90 s cold
+  start means frequent captures pay a full boot; set the timer from the cold-start cost, not
+  from a round number.
+- **One unexplained 300 s stall with no bytes from the guest** occurred on the first end-to-end
+  capture; two subsequent runs completed in 11–12 s. The adapter logged a proxy `TimeoutError`,
+  and no cause was established. Treat intermittent stalls as possible until a pattern appears.
+- **Auto-capture on a cloud provider** → unwanted switching/cost; use a dedicated endpoint.
 - **Skill with no description** → registered but never advertised; the model cannot
   choose it on its own. Verify the *advertised* list, not just the file's existence.
 - **A research-only detector misses coding loops.** The Spectacle session wrote the same
@@ -1558,6 +1735,19 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   `AGENTS.md` and the skill directories; a plugin that reads its own `*.jsonc` at init needs
   `opencode reload` after an edit, and touching the client config does not re-init it. Verify
   by counting a second `loading plugin` line in the server log, not by editing the file.
+- **Sharded-model filename expectation is Strata's catalog, not the script** → Zacaj's 3-shard `Swift-Qwen3.8-Flash-Next-Gyro-M-TQ2_0-00001/2/3-of-00003.gguf` was downloaded; a symlink `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf` was added for convenience. Strata's catalog (`setup.py:557`) defines Gyro-M with `"file": "Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf", "shards": 1`. When `run-gyro-m.sh` passes `--model-path` (becomes `--gguf-dir`), `gguf_dir_shards()` finds the alias first, treats the model as one file, and the engine errors: "shard 1 of 3 but opened as a whole model." **Fix:** remove the alias (and any `Swift-` names); keep only the three `Qwen3.8-Flash-Next-Gyro-M-TQ2_0-0000{1,2,3}-of-00003.gguf` hardlinks. The pack builder and Strata's setup then correctly consume the 3-shard chain and omit `--ple-gguf` (engine finds PLE from shard 1).
+- **Orphaned Hugging Face partials can fill the model volume** → repeated pause/resume + hotspot↔LAN switching during the Zacaj download created 9 `.incomplete` files (31 G, 30 G, 29 G, 16 G, 16 G, 384 M, 100 M, 70 M, 64 M = 121 G) in `/mnt/llm/strata-data/models/Gyro-M/.cache/huggingface/download/`. No `hf` process was running; each `.incomplete` had link count 1 (unreferenced). `find .cache/huggingface/download -name '*.incomplete' -delete` reclaimed 120 GiB (disk free 2.7 G → ~123 G). **Lesson:** after any partial download series, audit the cache; `hf download` does not auto-prune on network hops.
+- **`pkexec` strips exported env; Strata-engine tuning vars lost** → `run-gyro-m.sh` exported `STRATA_HC_Q8_TC=0`, `STRATA_HC_Q8_BF16TC=0`, `STRATA_ROUTE_TAIL_SKIP=7` before the `pkexec` call. Polkit strips the environment; `/proc/<engine>/environ` lacked them. The engine hit verify-window GPU stalls (`no progress for 60 s during a request… verify: timed out at layer 0`) and auto-restarted in a loop. **Fix:** pass the vars inside the namespace wrapper's `--` command via `/usr/bin/env`:
+  ```sh
+  exec /usr/bin/pkexec "$NAMESPACE_WRAPPER" \
+      --ld-library-path "$ENGINE_DIR" \
+      -- /usr/bin/env \
+           STRATA_HC_Q8_TC=0 \
+           STRATA_HC_Q8_BF16TC=0 \
+           STRATA_ROUTE_TAIL_SKIP=${STRATA_ROUTE_TAIL_SKIP:-7} \
+           "$STRATA_BIN" launch …
+  ```
+  Verified: engine PID has the vars; no stalls after fix; 33–36 tok/s sustained.
 
 ---
 
@@ -1573,8 +1763,18 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   plugins/research-ledger/         # session ledger, result fingerprints, loop escalation
   mcp/web-search/server.py         # web-search MCP wrapper (internet, not session history)
   secrets/<name>                   # file-based secrets (mode 600)
-  opencode-mem.jsonc               # memory plugin config
+  opencode-mem.jsonc               # memory plugin config (embedder + memory LLM channel)
   dcp.jsonc                        # context-pruning plugin config (its own file, not the client config)
+
+<SYSTEMD_USER_DIR>/                # user units for the on-demand memory endpoint
+  llama-adapter.service            # host proxy :8081 -> guest :8080; Environment=LLAMA_ADAPTER_IDLE_S
+  llama-vm.service                 # qemu guest; deliberately not enabled — the adapter starts it
+
+<VM_DIR>/                          # on-demand VM backend (hardware-specific; not required)
+  boot.sh                          # qemu: KVM, 1 vCPU, 2646 MB, vfio GPU, hostfwd 2222->22, 8080->8080
+  llama-adapter.py                 # GPU bind + boot + warm + proxy + idle release
+  bind-gpu.sh                      # vfio bind helper (root via pkexec)
+  disk.qcow2 / models.qcow2        # guest OS volume + weights volume
 
 <LLM_ROOT>/                        # dedicated volume
   <moe-engine>/                    # polystrata checkout + venv + server wrapper
@@ -1662,7 +1862,11 @@ Recorded for reference; **do not treat as requirements**.
 | Dense launch script | `/mnt/llm/serve-gemma12b.sh`, 1,893 B, sha256 `725a0e30…`; backups at `serve-gemma12b.sh.bak-before-unsloth-20261130` and `.bak-before-bf16-20261130` |
 | Dense pidfile | `/mnt/llm/llamacpp-gemma12b.pid`, validated against `/proc/<pid>/cmdline` |
 | Embeddings (memory only) | in-process Transformers.js `nomic-embed-text-v1` (768-d) inside `opencode-mem`; no standalone embedding service, and web search removed its old embedding reranker |
-| Memory | `opencode-mem` 2.41.1, `~/.opencode-mem`, UI `127.0.0.1:4747` |
+| Memory | `opencode-mem` 3.0.5, `~/.opencode-mem`, UI `127.0.0.1:4747` |
+| Memory LLM channel | dedicated OpenAI-compatible endpoint, not the session: `memoryProvider: "minicpm-vm"` (`openai-chat`, `http://127.0.0.1:8081/v1`), `memoryModel` = the guest GGUF path, `memoryApiKey: "local-vm-no-auth"`, `memoryExtraParams.chat_template_kwargs.enable_thinking: false`, `autoCaptureProviderOrder: "external-first"`, `autoCaptureIterationTimeout: 180000`, and **`opencodeProvider`/`opencodeModel` empty** so every profile path skips the client session |
+| Memory model | Sharp-MiniCPM5-2B `Q6_K_XL` (2.5B, n_ctx 65,536 / train 131,072, vocab 130,560) in the guest; `llama-server -ngl 99 -np 1 -c 65536 -t 2 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --no-mmproj --no-webui`; chat template carries `enable_thinking`, thinking on by default. Measured: 21 s / 600 tokens thinking off, 40 s / 1,306 tokens thinking on |
+| Memory endpoint | host adapter `127.0.0.1:8081` → guest `:8080`; `LLAMA_ADAPTER_IDLE_S=3600`; proxy upstream timeout 300 s; endpoints `/_adapter/status`, `/_adapter/start`, `/_adapter/release` |
+| Memory VM | headless qemu, KVM, 1 vCPU, 2646 MB, vfio `0000:06:00.0`/`.1`, hostfwd `2222->22`, `8080->8080`; cold path (GPU bind + boot + warm) ≤ ~90 s; `llama-vm.service` not enabled — started on demand |
 | Session search | `@nandoblanco/opencode-local-search` 1.2.0 (pinned via `@latest` in `plugins`); `/search` TUI popup + `Ctrl+P` palette entry + Desktop `Search` panel; zero-token read-only SQLite over `~/.local/share/opencode/opencode.db` |
 | Context pruning | `@tarquinen/opencode-dcp` 3.2.2 (tracked as `@latest` in `plugins`); own config `dcp.jsonc`; model-driven `compress` tool plus `/dcp` and `/dcp-compress`; thresholds `maxContextLimit "60%"`, `minContextLimit "20%"`, `nudgeForce: "strong"`, `showCompression: true`, `autoUpdate: false`; PR #693 fix applied (replaces cache dist with local build containing `reconcileCompressionBlocks`, no `resetOnCompaction`); outbound-only, stored history untouched |
 | Web search | self-hosted SearxNG + local Python MCP; native websearch provider Tavily (distinct from session search) |
@@ -1781,12 +1985,18 @@ Fixes applied:
    tool-calling round trip on each.
 7. Install supervisor plugin; test three-way switching (polystrata↔qfn↔dense), including
    stopping the qfn process, cloud eviction, exit cleanup.
-8. Install memory plugin with provider inheritance; verify capture + recall.
+8. Install memory plugin with a dedicated memory endpoint (§4.10.3) and an in-process
+   embedder; leave the session-provider fields empty; verify capture, recall and one profile
+   learning pass without opening a client session.
 8b. Install the local session-search npm plugin in `plugins`; verify `/search` finds an older
     session with no model turn and `Enter` opens it at the matched message.
 8c. Install the dynamic-context-pruning npm plugin in `plugins`; verify the `compress` tool and
     the `/dcp` commands are present, and express the compression thresholds as a percentage of
     each model's context window rather than as absolute token counts.
+8d. *(Only if the memory model runs in a VM.)* Install the adapter and guest units, set
+    `LLAMA_ADAPTER_IDLE_S` from the measured cold-start cost, point `memoryApiUrl` at the
+    adapter, and verify request → boot → warm → answer plus a clean idle release and GPU
+    return.
 9. Install the browser fetch fallback (Playwright Firefox) and the research-ledger plugin;
    add the per-model sampling guard (`repeat_penalty`, `reasoning_budget_message`); **tell the
    user** that OpenCode stops an agent after a maximum number of tool-call rounds per turn,

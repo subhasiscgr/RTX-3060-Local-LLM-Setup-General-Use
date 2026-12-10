@@ -77,6 +77,8 @@ instead of copying this machine's numbers; verify effective values with `opencod
 - Memory `add`/`search` works and capture uses the local provider.
 - `/search` opens with no model turn and `Enter` lands on the matched message.
 - Ledger: a reworded repeat is detected; retry escalation and the step cap behave as chosen.
+- On a unified-memory Apple target: GPU in-use stays under the wired cap at the chosen
+  context, and decode is spot-checked at a real long-position prompt, not only at position 0.
 - Context limits agree between engine `/health` and client `limit.context` after a reload.
 - Plugin load lines in the client log appear once per configured plugin.
 
@@ -89,6 +91,22 @@ instead of copying this machine's numbers; verify effective values with `opencod
 - Full source of the custom tools, scripts and tuned parameters is in `llmsetup-custom-code.md`
   in this directory. Those parameters are **hardware-dependent**: copy them blindly only when
   the target machine is near-exact to this one; otherwise re-derive them.
+
+## Cross-platform note — budget Apple Silicon
+
+This sheet's reference host is the PC above; [`mac_bench.md`](mac_bench.md) benchmarks a
+second target (M4 base, 16 GB unified memory) and its numbers do not transfer. Budget
+Apple hardware is far less forgiving for local LLMs: one shared memory pool under a hard
+wired GPU cap (12,288 MiB there), no separate-VRAM slack, and Metal dequantization of
+mixed IQ/K quants with no integer tensor-core path. The same Qwen 27B IQ3_XXS that decodes
+at ~32 tok/s on the RTX 3060 PC runs at 4.5 tok/s (2.2 with MTP) capped at 32K context on
+the M4, while a uniform Q4_0 Gemma 12B is the viable production choice there — expect
+~9 tok/s at real ~15K agentic positions even so. Two transferable cautions: choose quants
+for a uniform, kernel-friendly format on the target GPU, not file size alone; and never
+point memory auto-capture at the resident local engine on a small unified-memory host
+(it can be handed repeated ~16K-token prompts and starve real sessions — see
+`mac_bench.md` §8A.3; leave capture off or use a cloud provider/model for it). Brief in
+[`qwen27b.md`](qwen27b.md) §"Apple Silicon (M4, 16 GB)".
 
 ## Out of scope
 
