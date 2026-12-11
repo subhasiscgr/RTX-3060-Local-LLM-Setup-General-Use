@@ -1586,6 +1586,12 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     returns the GPU and stops the guest. Editing `LLAMA_ADAPTER_IDLE_S` takes effect only after
     `systemctl --user daemon-reload && systemctl --user restart llama-adapter.service`, and a
     restart adopts a running guest instead of rebooting it — confirm `vm_running` stayed true.
+30. **Looped model fits the card.** For any model with `num_loops > 1`, read `block_count`,
+    `num_loops`, `head_count_kv` and `key_length` from the GGUF rather than inferring from the
+    parameter count, then compute `block_count × num_loops × head_count_kv × key_length × 2 ×
+    bytes/value` and confirm weights + KV + overhead fit at the intended context. Nanbeige4.3-3B
+    needs 66 KiB/token at q5_1 (2.06 GiB at 32K) and reaches only ~15,360 tokens on a 4 GB card
+    (Appendix E).
 
 ---
 
@@ -1595,6 +1601,10 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   mutual-exclusion explicit, not incidental. qfn has no in-process unload — switching away
   requires stopping its process, and its K/V live in pinned host RAM, not VRAM.
 - **CUDA graph OOM under load** → keep a VRAM reserve.
+- **Looped model on a fixed-VRAM card** → the extra passes duplicate the KV cache, not the
+  weights. Size the cache from `block_count × num_loops` before benchmarking, and never read
+  "3B" as "small-card model": a 512K-native 3B with 44 cached layers needs ~66 KiB/token at
+  q5_1 and tops out near 15K tokens on 4 GB (Appendix E).
 - **Wrong token field** → many OpenAI-compatible servers require `max_tokens`.
 - **Reasoning field mismatch** → set the field the server emits (`reasoning_content` vs
   `reasoning`), or reasoning disappears from the client.
@@ -2129,6 +2139,46 @@ Some looped models release "Unrolled" versions. This type of version "expands" t
 actual layers during the model conversion phase, thereby sacrificing the memory savings advantages of
 weight sharing in exchange for direct compatibility with all standard inference engines (including
 llama.cpp).
+
+### Looped models pay the parameter saving back in KV cache
+
+Weight sharing across passes is only half the accounting, and it is the flattering half. Every
+pass needs its own attention keys and values, because pass 2 receives a different hidden state
+than pass 1; sharing one slot would attend to the wrong vectors. llama.cpp's `nanbeige` path
+makes the trade explicit (`src/models/nanbeige.cpp`): it expands `block_count × num_loops` into
+logical layers (`hparams.n_layer_all`), copies the layer descriptors over shared weights, and
+notes "each slot still has its own KV index". The cache is then sized from the expanded depth:
+
+    kv_bytes_per_token = block_count × num_loops × n_head_kv × head_dim × 2(K,V) × bytes/value
+
+Nanbeige4.3-3B Q4_K_M declares `block_count 22`, `num_loops 2`, `head_count 48`,
+`head_count_kv 8`, `key_length 128` and a native `context_length 524288` — 44 cached attention
+layers, 90,112 KV values per token:
+
+| KV type | bytes/token | 8K | 32K |
+| --- | ---: | ---: | ---: |
+| f16 | 180,224 (176 KiB) | 1.38 GiB | 5.5 GiB |
+| q8_0 | 95,744 (93.5 KiB) | 748 MiB | 2.92 GiB |
+| q5_1 | 67,584 (66 KiB) | 528 MiB | 2.06 GiB |
+| q4_0 | ≈50,688 (49.5 KiB) | ≈396 MiB | ≈1.55 GiB |
+
+Measured on the 4 GB GTX 970 (DFlash off, q8_0): 3,315 MiB resident at 8K and a hard ceiling of
+15,360 tokens (15,872 OOM). q5_1 at 32K is 2.06 GiB against roughly 0.85 GiB free after weights
+and context, so that configuration is arithmetically impossible, not merely mistuned. The same
+target on the 12 GB RTX 3060 uses 4,730 MiB with DFlash off and runs normally.
+
+The penalty is not specific to Nanbeige. Of its 4.2× per-token gap to MiniCPM5-2B (42 layers,
+2 KV heads, 42 KiB f16), about half is the second pass (44 vs 22 layers) and half is KV-head
+width (8 vs 2). A looped model buys depth at the price of the one resource a small card cannot
+spare, and a 512K-native 3B is designed for a GPU far above 4 GB.
+
+As of 2026-12, constant-memory looped inference — a recurrent state carried between passes
+instead of a per-pass KV cache — remains research-stage, and no shipping engine was found that
+avoids the per-pass cache. Treat `num_loops` as a hard multiplier on KV for every looped model
+deployed today, and size the context as
+`(VRAM − weights − overhead) / kv_bytes_per_token` before selecting a model for a fixed-VRAM
+card. The escapes are a smaller window, a lower-bit KV type, CPU-resident KV
+(`--no-kv-offload`, slow), or a larger card; none of them is free.
 
 ### Status of generic internal loop logic in llama.cpp
 
