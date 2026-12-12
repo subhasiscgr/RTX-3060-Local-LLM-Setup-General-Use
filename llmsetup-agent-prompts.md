@@ -71,6 +71,15 @@ for it. Commits are scoped to the files changed and verified, `git init` require
 and secrets/`.env` files/large binaries are never committed (`git status` first). No other
 prompt body changed; the rest of Parts 0–2 still match disk.
 
+Re-verified 2026-12-13: Part 0 (`AGENTS.md`) gained an **Automated UI tests** section after
+**Git checkpoints**. When an automated test's result depends on what the user does with the UI,
+the agent must state before the run whether the user is expected to interact (click, type,
+confirm a dialog) or must leave the UI completely alone, and when that expectation changes.
+Otherwise the agent cannot tell whether an observation came from the program under test or
+from the user, and will misattribute failures or credit a test that only passed because the
+user intervened. If the user's involvement is unknown, the agent stops and asks instead of
+concluding. No other prompt body changed; the rest of Parts 0–2 still match disk.
+
 ---
 
 ## How the effective system prompt is composed
@@ -348,6 +357,21 @@ the program runs as intended — make a local git commit before starting the nex
   changes.
 - If the workspace is not a git repository, ask before running `git init`.
 - Never commit secrets, credentials, `.env` files, or large binaries; check `git status` first.
+
+## Automated UI tests
+
+When an automated test is running and its result depends on what the user does with the UI —
+whether they are meant to interact (click, type, confirm a dialog) or must leave it completely
+alone — tell the user the expectation before the test starts, and name the moment it changes:
+"do not touch the window until I report back" or "click Save when the dialog appears".
+
+- State it once per run, not per step, and say what "leave it alone" covers (pointer, keyboard,
+  focus changes, resizing).
+- Without that instruction you cannot tell whether something you observe came from the program
+  under test or from the user, and you will misattribute failures or pass a test that only
+  passed because the user intervened.
+- If the user's involvement is unknown for the current run, stop and ask before drawing a
+  conclusion from the observation.
 ~~~
 
 ---
