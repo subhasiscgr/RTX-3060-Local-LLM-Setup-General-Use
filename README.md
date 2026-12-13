@@ -133,8 +133,10 @@ Records the rule that engine-level optimisation does not change cold-prefill mat
 **Contents:** the bytes-moved rule (prompt tokens × layers × experts touched × bytes per
 expert that miss VRAM); the three real levers (resident experts, bytes per expert, context
 size); the keep/remove decision; measurements for Qwen3.6-35B-A3B, Inkling-2-Mini, Qwen3.8-27B
-on the hand-rolled llama.cpp build, llamAmpere, and a Mac Mini note (untested when written;
-measured follow-up in `mac_bench.md`); rules of thumb.
+on the hand-rolled llama.cpp build, llamAmpere, and the measured Apple Silicon (M4,
+16 GB) result for the same 27B artifact, plus the sparse-MoE prefill fix measured on that
+Mac in 2026-12-13 (Qwen4-33B-A3B, ~3 B active: 2.6× Gemma's prefill; details in
+`mac_bench.md` §9); rules of thumb.
 
 **Use it when:** choosing a context size or quant, or asking why a model was removed.
 
@@ -229,15 +231,24 @@ unified-KV-pool fix for two parallel slots; the long-position effect (~9 tok/s a
 agentic positions vs 16 tok/s at position 0); Swift Qwen 3.8 27B IQ3_XXS hitting a Metal
 dequantization wall (4.5 tok/s, MTP regressing to 2.24 tok/s); MLX/mlx-lm tying prefill
 but losing decode/MTP/vision, and why oMLX's SSD tier spills KV cache, not weights;
-the dequantization-penalty analysis (quant uniformity beats file size on Metal); and the
+the dequantization-penalty analysis (quant uniformity beats file size on Metal); the
 2026-12-10 addendum (slot-affinity/prefill-starves-decode, unified KV verification, the
-opencode-mem phantom-workload incident, non-flat long-context prefill).
+opencode-mem phantom-workload incident, non-flat long-context prefill); and the
+2026-12-13 sparse-MoE section (§9) — dense Gemma's 88 tok/s prefill is FLOP-bound
+(~46% of FP32 peak, MLX ties it exactly), and the lever that works is fewer FLOPs per
+token: a pruned sparse MoE, `Qwen4-33B-A3B` (~3 B of 33 B params active, IQ2_XXS) with an
+index-spilled Q2_0 engram, prefills at 224–237 tok/s (2.6× Gemma) and decodes at
+31.9 tok/s with its own MTP head (2×), fitting 11.48 GiB wired — at the cost of 8 K
+context only, no vision, a CPU-side attention path (Metal FlashAttention unsupported for
+this arch), 96% wired-cap use plus swap, and llama.cpp b13171 (b11425 cannot load the
+engram). 33 B total / 3 B active is roughly the largest sparse model a 16 GiB M4 fits.
 
 **Use it when:** choosing a model/quant/runtime for a 16 GB Mac, setting
-`iogpu.wired_limit_mb` and context expectations there, or judging why budget Apple
-Silicon needs kernel-friendly uniform quants where a budget PC does not. A short Qwen-27B
-brief is in [`qwen27b.md`](qwen27b.md); the authoritative prefill/context context for the
-PC remains `prefill.md`.
+`iogpu.wired_limit_mb` and context expectations there, judging why budget Apple
+Silicon needs kernel-friendly uniform quants where a budget PC does not, or deciding
+whether a sparse MoE is worth its context/vision/memory costs for prefill-heavy work.
+A short Qwen-27B brief is in [`qwen27b.md`](qwen27b.md); the authoritative
+prefill/context context for the PC remains `prefill.md`.
 
 ---
 

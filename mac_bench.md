@@ -1,6 +1,6 @@
 # Mac Local-LLM Benchmark Report — Gemma 4 12B, Qwen 27B, MLX/oMLX
 
-**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A)
+**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A; updated 2026-12-13 — see §9, sparse MoE)
 **Machine:** Apple M4 base (Mac16,10), 16 GB unified memory, 10-core GPU (Metal 4)
 **GPU wired cap:** `iogpu.wired_limit_mb = 12288` (raised from the ~10.9 GiB default); idle GPU accelerator memory ≈ 230 MiB
 **Nominal memory bandwidth:** ~120 GB/s (shared CPU/GPU pool — there is no separate VRAM)
@@ -12,6 +12,7 @@
 > 4. The single-digit tok/s seen in the "What is a MOSFET" session is **real but misattributed**: at the ~14–16K-token positions of a live agentic session, decode drops to ~9 tok/s (see §3). The 16 tok/s headline is a *short-context* number.
 > 5. oMLX's SSD tiering spills the **KV cache**, not the weights. It does **not** let a model larger than RAM run (see §7).
 > 6. **2026-12-10 corollaries (§8A):** (a) 2 parallel slots initially *hurt* — non-unified slots lose prefix affinity (cache=0 full re-prefills) and a long prefill on one slot starves decode on the other (0.07–2 tok/s); fixed with a **unified KV pool** (131072 pool, 65536/slot limit, GPU 10,268 MiB). (b) **opencode-mem auto-capture** was silently issuing 16K-prompt structured-output calls to the local Gemma on session idle (180 s timeouts ×3, orphaned generations) — disabled. (c) Prefill at 15K+ context is **not flat**: incremental prefill falls to ~62–68 tok/s and full 15–16K cache-miss prefills take 170–215 s.
+> 7. **2026-12-13 corollary — the structural fix for the prefill ceiling (§9):** Gemma's 88 tok/s is *FLOP-bound*, not bandwidth- or flag-bound (~2.1 TFLOP/s ≈ 46% of FP32 peak, and MLX ties it exactly). The only lever left is **fewer FLOPs per token**, i.e. a **sparse mixture-of-experts model**. Measured: **Qwen4-33B-A3B (33B total, ~3B active) prefills at 224–237 tok/s — 2.6× Gemma — and decodes 2× faster (31.9 vs 16.0 tok/s with its own MTP head)**, fitting in 11.48 GiB wired. Cost: 8K context (not 128K), no vision projector, and ~1.2 GiB more RAM than the machine can spare without swap.
 
 ---
 
@@ -257,7 +258,110 @@ Interpretation: each new token attends over the whole prefix, so incremental pre
 4. **Watch prompt growth.** The car session reached 26–33K prompt tokens; TTFT scales with uncached tokens + reasoning at ~6 tok/s. Compact or start fresh sessions for quick questions; use a low/no-reasoning variant for latency-sensitive asks.
 5. **Diagnose by phase, not by spinner:** `/slots` (`processed` vs `cache` vs decode `n_gen` in the log) distinguishes queueing, prefill, and hidden-reasoning decode — the three states all look identical in the UI (§3, §8A.1).
 
-## 9. Caveats
+## 9. Sparse MoE: the structural fix for the prefill bottleneck (2026-12-13)
+
+§2 and §6.1 left one number under-examined: Gemma's prefill sits at **88 tok/s and no flag moves it**. This section reports what does move it, measured on the same machine two days later: not a flag, not a quant, but an architecture — a sparse mixture-of-experts model.
+
+### 9.1 The bottleneck restated in FLOPs
+
+Prefill cost is `2 × N_params × N_tokens` FLOPs. For Gemma 4 12B: `2 × 11.907 B × 88 tok/s ≈ **2.1 TFLOP/s**`, about **46% of the M4 GPU's ~4.5 TFLOPS FP32 peak**. The missing 54% is Q4_0 unpack, non-power-of-two head_dim simdgroup shapes, and q8_0 KV dequant inside the attention loop (§6.1) — and because MLX lands on exactly the same 88.0 tok/s with a completely different runtime, that ceiling is a property of **dequantized matmul on Apple GPUs**, not of llama.cpp.
+
+So there are exactly two levers:
+
+1. **Make the kernels more efficient.** No movement in 2026; even the Metal FA fast path is currently unavailable for the newest architectures (§9.5).
+2. **Do fewer FLOPs per token.** That is what sparsity buys: an MoE reads a small active subset of its parameters per token, so tokens per second rises while total FLOP/s *falls*.
+
+### 9.2 Model and setup under test
+
+| | |
+|---|---|
+| Model | `Qwen4-33B-A3B-Pruned-IQ2_XXS.gguf` — 10,876,100,640 B, sha256 `912e5144…71b9f` (verified) |
+| Base | `Qwen/Qwen4-35B-A3B`, expert-pruned 256 → 230 experts (33B of 35B), imatrix-derived IQ2_XXS (911 tensors) |
+| Sparsity | **~3 B active parameters per token** out of 33 B total |
+| Engram (PLE) | `Qwen4-35B-A3B-engram-Q2_0.gguf_file` — 5,771,077,088 B, sha256 `e38081eb…0012a` (verified), one tensor `per_layer_token_embd.weight` `[128 × 160003584]`, Q2_0 |
+| Engine | llama.cpp **b13171** (1.1.1-dev, commit 88405c1af) — required: the previous build 11425 has no `--ple`/`--shard`, so it cannot load an external engram at all |
+| Flags | `-ngl 99 -c 8192 -fa on -t 8 --jinja -np 1`, plus `--spec-type draft-mtp --spec-draft-n-max 3` for the MTP rows |
+| Method | `llama-bench` cannot test this configuration (it accepts neither `--ple` nor `--spec-type`), so every number below is a timed `/completion` request read from the response's `timings` block |
+
+### 9.3 Measured, head-to-head
+
+| Metric | Gemma 4 12B QAT-Q4_0 (§2) | Qwen4-33B-A3B IQ2_XXS + Q2 engram | Ratio |
+|---|---:|---:|---:|
+| Total / active params | 11.9 B dense | 33 B total / **~3 B active** | — |
+| Weight bytes on disk | 6.72 GB | 10.88 GB + 5.77 GB engram | 2.5× |
+| **Prefill (2.7 K prompt, warm)** | **88.1 tok/s** | **223.7 / 236.7 tok/s** | **2.6×** |
+| Decode, no speculation | 10.87 tok/s | 22.83 tok/s | 2.1× |
+| **Decode, MTP** | **16.25 tok/s** (n-max 4) | **31.93 tok/s** (n-max 3, 82% accept) | **2.0×** |
+| Attention / KV path | Metal FlashAttention fast path | **CPU fallback** — FA unsupported for this arch (§9.5) | — |
+| Load to ready | — | 22 s cold, **6 s** warm cache | — |
+| GPU wired | 10,268–10,286 MiB | **11.48 GiB** (752,673 pages) | +1.2 GiB |
+| Swap in use | ~0 | **0.91 GB**, `memory_pressure` 10% free | — |
+| Context | **128 K** | **8 K tested**, untested above | −16× |
+| Vision | ✅ mmproj + image tokens | ✗ no mmproj in this repo | — |
+
+Prefill was flat across the prompt lengths tested (15 tokens to 2.7 K) and unchanged by speculation (210–237 tok/s in every configuration). Whether it stays flat past 8 K is untested — see §9.5 and the §8A.4 contrast.
+
+### 9.4 Why it is faster: arithmetic, not kernels
+
+The honest accounting, because the intuitive explanation is wrong:
+
+- FLOPs per token: Gemma `2 × 11.9 B ≈ 23.8 GFLOP`; MoE `2 × 3 B ≈ 6 GFLOP` → **4× fewer**.
+- Achieved throughput: `236 tok/s × 6 GFLOP ≈ **1.42 TFLOP/s**` — that is only **~31% of peak**, *worse* efficiency than Gemma's 46%.
+- Net: 4× fewer FLOPs ÷ 1.5× worse kernel efficiency = **2.6× faster**.
+
+So the MoE does not execute matmuls better — it executes far fewer of them, and wins anyway. Two consequences follow:
+
+1. **The efficiency gap is now visible and quantified.** If a Metal FlashAttention path for this architecture ever lands (currently disabled, §9.5), prefill should climb well past 236 tok/s without touching the model.
+2. **A dense model cannot follow.** Gemma at 46% efficiency would need ~350 tok/s to match this FLOP rate, which is above the GPU's compute ceiling for a dense 12B. On this hardware, dense prefill is stuck at ~88.
+
+Decode follows the same logic from the other side. Gemma streams 6.96 GB of weights per token (10.87 tok/s ≈ 76 GB/s effective, near the practical ceiling). The MoE streams only its active experts — roughly **1–1.5 GB per token** at 2.6 bpw, i.e. 23–34 GB/s at 22.8 tok/s — well under the 120 GB/s ceiling, so its decode is still kernel-bound rather than bandwidth-bound (§6.2), which is exactly why its own MTP head adds +40%.
+
+### 9.5 The attention (KV) path runs on the CPU — this is a second bottleneck, not just a missing optimisation
+
+The load log does not merely report FlashAttention as "off". It reports a **device split**:
+
+```
+W resolve_fused_ops: layer 3 is assigned to device MTL0 but Flash Attention over K/V rows
+  is assigned to device CPU (usually due to missing support)
+Flash Attention over K/V rows not supported, set to disabled
+```
+
+Read precisely: the layer's weight matmuls sit on `MTL0` (the GPU), but the **attention computation over the K/V rows** was placed on **CPU**, and the fused-op resolver then disabled the fast path rather than cross-device split it. So on this architecture the per-token attention reduction — reading the KV cache, `softmax(QKᵀ)V`, the part that grows with context — executes on CPU threads and crosses the shared unified-memory bus, while the same silicon runs the projections and FFN.
+
+This is measurable in the shape of the results and explains all four anomalies in §9.3–9.4 at once:
+
+1. **Prefill is fast and flat** (224–237 tok/s, unchanged by speculation): prefill throughput is dominated by the FFN/attention *projections*, which are on the GPU, and by 1,024-token ubatches where the CPU-side attention term amortises over a large batch.
+2. **Decode sits at only ~31% of FLOP peak** while prefill-equivalent work suggests better: at batch 1 there is no batching to hide the CPU attention pass, so every token pays a CPU round trip plus graph-launch overhead. The GPU finishes the projections and then waits.
+3. **`-fa on` is accepted and silently ignored**, and the KV-type cliffs of §2 (q8_0/q4_0 → 33.6 tok/s) did **not** reproduce: there is no Metal FA fast path in play here for the mixed-type penalty to fall off. The setting is inert on this model, not merely ineffective.
+4. **`-ctk/-ctv` quantisation now buys memory only, not speed** — the dequant savings that a GPU FA kernel would realise are being paid on CPU threads regardless.
+
+**Consequences for this machine:**
+
+- **Context growth will cost more here than on Gemma.** The CPU-side attention term is O(position) and executes without SIMD-friendly batching. §8A.4 measured a ~25% prefill-rate decay by 15 K position *with* Metal FA working; with the attention path on CPU the decay should be steeper. **This is a prediction, not a measurement** — this run only verified 8 K, and that is precisely why 8 K rather than 16 K was adopted for the MoE.
+- **No RAM or flag change fixes it.** Raising `iogpu.wired_limit_mb` adds space for weights, not for this; `--flash-attn`, `-ctk/-ctv`, `-ub` and thread count do not move the op back to the GPU. Only a ggml/Metal kernel that supports this architecture's attention (the `indexer`/hybrid path — the log's `blk.40.indexer.*` tensors hint at the likely culprit) closes it.
+- **It reframes the headroom.** The 1.42 TFLOP/s figure in §9.4 is a *combined* GPU+CPU number. The GPU is not the binding constraint at 236 tok/s; the CPU attention pass and the host↔device handoff are. Any future b13171-class build that enables FA for this arch should improve both prefill and decode without touching the model — that is the cheapest remaining win on this hardware, and it is upstream's to ship.
+- **Practical setting while it lasts:** leave `-fa on` harmlessly, expect single-slot-only serving (the CPU attention pass is not parallel across slots), and keep context at 8 K.
+
+### 9.6 The mechanism worth stealing from §7, and the costs
+
+**The engram is not resident in RAM.** 10.88 GB backbone + 5.77 GB engram = 16.65 GB on a 16 GiB machine, yet wired sits at 11.48 GiB (backbone 10.13 GiB + KV/buffers). The 5.77 GB `per_layer_token_embd` is mmapped and indexed **by token id**, one row per layer per token (~10 KB read per token), so it lives in page cache or streams from NVMe at negligible cost. This is the exception that proves §7's rule: a *lookup table* can spill to SSD because it is accessed by index; a weight matrix cannot, because every element is needed every token. It is also why the Q2_0 engram (5.77 GB) is the right choice over the IQ4_NL default (11.52 GB) on a 16 GiB box.
+
+Costs, all measured or observed on this run:
+
+- **Memory is at the wall.** 11.48 GiB of a 12,288 MiB wired cap (96%), plus 912 MB of swap and 10% memory_pressure. Stable across 10+ load/unload cycles with no OOM, but there is no headroom: a browser open during a run would push it over.
+- **Context collapses.** 8 K tested; the model allocates up to ~12 GiB for weights alone, so 128 K is not available at any quant that fits.
+- **The KV/attention path executes on CPU** (§9.5), so every number above is pre-FA and CPU-attention-bound — the gap to Gemma is a floor, not a ceiling.
+- **Speculation is model-specific in both directions.** MTP n-max 3: +40% (82% acceptance). `ngram-simple`/`ngram-map-k`: **−13%** (14% acceptance). Draftless n-gram lookup, which looks attractive on paper for code, is a net loss on this model. The MTP tensors ship inside the GGUF (~7 MB at IQ2) but are wired in only when `--spec-type draft-mtp` is passed — otherwise llama.cpp logs all 30-odd `blk.40.*` tensors as "unused tensor … ignoring".
+- **It is a thinking model.** Output arrives as `reasoning_content` before `content`; with a small `max_tokens` the budget is consumed by reasoning and `content` returns empty. Budget accordingly.
+- **No vision projector** in the pruned repo.
+
+### 9.7 What this changes
+
+- **Dense Gemma keeps the general-purpose role** — 128 K context, vision, mature MTP, 10.3 GiB — but its prefill is structurally capped. No configuration change reaches 120 tok/s.
+- **The MoE takes prefill-heavy work**: long-document ingest, repo-wide refactors, RAG extraction, bulk summarisation — 2.6× faster to process input, 2× faster to finish, at the cost of context and 1.2 GiB of RAM.
+- **Calibration point for "how big can this machine go":** 33 B total / 3 B active at IQ2_XXS with a Q2_0 engram is approximately the largest sparse model that fits a 16 GiB M4 — and it only fits because the engram is index-spilled, not resident.
+
+## 10. Caveats
 
 - Single machine, batch-1, greedy decoding; all figures are medians of 2 runs unless the log provides a distribution.
 - `peak_memory` (MLX allocator) and ioreg GPU MiB are different metrics; cross-runtime memory comparisons are approximate.
@@ -265,12 +369,16 @@ Interpretation: each new token attends over the whole prefix, so incremental pre
 - The oMLX *binary* was not benchmarked; §5/§7 extrapolate from mlx-lm (its engine) + published oMLX documentation/reviews.
 - Log-based session analysis (§3) covers 59 timed request pairs; prompt text is not recorded by llama-server, so individual sessions are matched by shape (prompt size, generation length, position), not by content.
 - §8A data is production-log telemetry (2026-12-10), not a controlled sweep: long-context prefill/decode rates are quoted with their slot/cache state because contention (other slot prefilling, mem captures) moves them by up to an order of magnitude; task→session matching uses slot-params signatures and DB timestamps as in §3.
+- §9's MoE numbers are single timed `/completion` requests rather than medians of 2, on a machine at 96% of its wired cap with swap active — treat them as ±5%. Prefill was reproduced across 6 configurations (210–237 tok/s), decode across 7 (§9.4 table), so the 2.6× / 2× ratios are robust even though individual figures are single-run.
+- §9 context behaviour above 8 K is **untested**, and the CPU-attention finding (§9.5) predicts it degrades faster than Gemma's §8A.4 curve. Do not assume 16 K or 32 K works on this box.
+- §9 used llama.cpp b13171 (`~/.llama/engines/llama-server-b13171/`), not the b11425 used for §1–§8A; b11425 has no `--ple`/`--shard` and cannot load this model at all, so the two halves of this report are not engine-identical.
 
 ## Appendix — artifacts
 
 - Sweep dir: `/private/var/folders/r8/v_82j38n57q1h93yjmcwb8bh0000gn/T/opencode/sweep/` (`results.txt`…`results5.txt`, `results_mlx.txt`, `results_mlx2.txt`, `results_mlx_longdec.txt`, `bench_one.py`, `bench_mlx.py`)
 - MLX model copy (8.2 GB): `…/sweep/gemma4-12b-qat-mlx/` — note this is in a temp directory macOS may purge; move it to keep it. `model-mtp.safetensors` name restored after benchmarking (mlx-lm refuses to start with it present under that name).
 - Engines: `~/.llama/serve-gemma12b.sh` (:8008), `~/.llama/serve-qwen27b.sh` (:8090); logs in `~/.llama/logs/`.
+- §9 artifacts: model + engram + loader in `~/.llama/models/qwen4-33b-pruned/` (`Qwen4-33B-A3B-Pruned-IQ2_XXS.gguf`, `engram/Qwen4-35B-A3B-engram-Q2_0.gguf_file`, `serve.sh`, `BENCH.md`, `STATE.md`, `serve-mtp3-final.log`); engine `~/.llama/engines/llama-server-b13171/` (b13171, side-by-side with the b11425 engine); server on :8081.
 
 ## Sources (oMLX SSD-tier claims, §7)
 

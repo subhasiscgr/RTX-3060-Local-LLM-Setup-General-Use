@@ -222,6 +222,41 @@ VRAM; llama.cpp b11425/Metal, `-ctk q8_0 -ctv q8_0`, ub 512. Same artifact (10.4
   unified-memory target, price the quant's kernel path and the wired cap before context
   size — and before file size/bpw.
 
+### Sparse MoE: the lever that does move prefill (2026-12-13, measured on the M4 Mac)
+
+This reinforces §1 from the other side: engine optimisation cannot move dense prefill
+because it is FLOP-bound. Gemma 4 12B's 88 tok/s ≈ 2.1 TFLOP/s ≈ 46% of the M4 GPU's FP32
+peak, with MLX landing on exactly the same 88.0 — so the ceiling is dequantized matmul on
+Apple GPUs, not llama.cpp, and no flag moves it (`mac_bench.md` §9.1). The lever that
+works is **fewer FLOPs per token**: a sparse mixture-of-experts model. Measured
+(`mac_bench.md` §9):
+
+- `Qwen4-33B-A3B` (Qwen4-35B-A3B expert-pruned 256 → 230 experts, ~3 B of 33 B params
+  active per token), IQ2_XXS backbone plus a Q2_0 "engram" (`per_layer_token_embd`,
+  5.77 GB, mmapped and indexed by token id — the `mac_bench.md` §7 exception: a lookup
+  table can spill to SSD/page-cache because it is read by index; a weight matrix cannot):
+  **prefill 224–237 tok/s, 2.6× dense Gemma**, flat from 15 tok to 2.7 K prompts and
+  unchanged by speculation; decode 22.8 tok/s unassisted, **31.9 tok/s with its own MTP
+  head** (n-max 3, 82% acceptance) — 2× Gemma. Fits at 11.48 GiB wired.
+- Costs, all measured: **8 K context only** (nothing above tested; weights alone allocate
+  ~12 GiB, so 128 K is out at any quant that fits), no vision projector, memory at 96% of
+  the wired cap plus 0.91 GB swap, and the **attention/KV path runs on the CPU** — Metal
+  FlashAttention is unsupported for this architecture, so the O(position) prefill decay
+  of the §8A.4 kind should bite *earlier* than Gemma's (prediction, not measurement).
+  Numbers are single timed `/completion` runs (±5%, prefill reproduced across 6 configs)
+  on llama.cpp b13171; the b11425 used elsewhere in `mac_bench.md` cannot load an
+  external engram at all (`--ple`/`--shard` missing).
+- Division of labour on that machine: dense Gemma 12B keeps the general-purpose role
+  (128 K ctx, vision, mature MTP); the MoE takes prefill-heavy work — long-document
+  ingest, repo-wide refactors, RAG extraction, bulk summarisation — at the cost of
+  context and ~1.2 GiB RAM. 33 B total / 3 B active at IQ2_XXS with a Q2_0 engram is
+  approximately the largest sparse model a 16 GiB M4 fits, and only because the engram
+  is index-spilled, not resident.
+
+Takeaway for this file: the bytes-moved/FLOP math of §1 is unchanged; what is new is that
+"do fewer FLOPs per token" is now a **measured** option on small Apple hardware, not just
+a context-vs-speed trade on CUDA.
+
 ## 6. Rules of thumb carried forward
 
 - Quantize KV **before** shrinking context — but price the expert cache, not just the KV bytes.
@@ -233,6 +268,9 @@ VRAM; llama.cpp b11425/Metal, `-ctk q8_0 -ctv q8_0`, ub 512. Same artifact (10.4
   therefore not a benefit for agent traffic.
 - Judge cold prefill on a real prompt from the engine log (tokens read / seconds), never by
   extrapolating from KV size or a benchmark with reused prefixes.
+- When flags and quants are exhausted, the remaining prefill lever is **fewer FLOPs per
+  token**: sparsity. A pruned sparse MoE was the only thing measured to break the dense
+  prefill ceiling (~2.6× on the M4 Mac, §5) — bought with context, vision and RAM headroom.
 - Sources: local engine logs and configs under `/mnt/llm/polystrata/`, `~/chezrd.md`,
-  `qwen27b.md`, `mac_bench.md` (Apple Silicon measurements in §5), Unsloth and ISTA-DASLab
-  model cards, HF file listings.
+  `qwen27b.md`, `mac_bench.md` (Apple Silicon measurements and the sparse-MoE prefill
+  result, §5), Unsloth and ISTA-DASLab model cards, HF file listings.
