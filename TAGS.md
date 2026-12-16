@@ -104,7 +104,8 @@ file for a task.
 | `flash_next.md` | implementation-snapshot, measurement, decision-record | inference-engine, moe, model, quantization, gpu, client, boot, system-optimization | configure, operate, tune, explain | current |
 | `prefill.md` | measurement, decision-record | moe, dense, model, quantization, gpu, inference-engine | tune, explain | current, historical |
 | `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, metal, inference-engine | explain, tune | not-installed, experiment, historical |
-| `mac_bench.md` | measurement, decision-record | inference-engine, dense, model, quantization, metal, mlx, gpu, memory | tune, explain, troubleshoot, configure | current, experiment |
+| `mac_bench.md` | measurement, decision-record | inference-engine, dense, moe, model, quantization, metal, mlx, gpu, memory | tune, explain, troubleshoot, configure | current, experiment |
+| `agent_security_risks_general.md` | measurement, decision-record | agents, memory, plugin, mcp, privilege-escalation, client | explain, troubleshoot, configure, rebuild | current |
 | `minicpm.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current |
 | `small_model_failure.md` | measurement, decision-record, appendix | dense, model, agents, inference-engine | explain, tune, troubleshoot | current |
 | `nvunlock_freeze.md` | incident-report, measurement | boot, gpu, system-optimization, inference-engine, model | troubleshoot, explain | historical, warning |
@@ -126,5 +127,6 @@ file for a task.
 - **`vm` / `gtx970-vm`** → `minicpm.md`.
 - **`not-installed` / `experiment`** → `qwen27b.md`; also the removed models/artifacts in
   `prefill.md` and `llmsetup-custom-code.md` §10.
+- **`agents` / `memory` / `privilege-escalation` / `security`** → `agent_security_risks_general.md` (4-tier threat model, memory poisoning evidence, defensive architecture).
 - **`secrets`** → configuration sections of `llmsetup-current.md` and
   `llmsetup-custom-code.md`; values are `{file:...}` references only.
