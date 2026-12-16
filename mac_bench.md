@@ -12,7 +12,7 @@
 > 4. The single-digit tok/s seen in the "What is a MOSFET" session is **real but misattributed**: at the ~14–16K-token positions of a live agentic session, decode drops to ~9 tok/s (see §3). The 16 tok/s headline is a *short-context* number.
 > 5. oMLX's SSD tiering spills the **KV cache**, not the weights. It does **not** let a model larger than RAM run (see §7).
 > 6. **2026-12-10 corollaries (§8A):** (a) 2 parallel slots initially *hurt* — non-unified slots lose prefix affinity (cache=0 full re-prefills) and a long prefill on one slot starves decode on the other (0.07–2 tok/s); fixed with a **unified KV pool** (131072 pool, 65536/slot limit, GPU 10,268 MiB). (b) **opencode-mem auto-capture** was silently issuing 16K-prompt structured-output calls to the local Gemma on session idle (180 s timeouts ×3, orphaned generations) — disabled. (c) Prefill at 15K+ context is **not flat**: incremental prefill falls to ~62–68 tok/s and full 15–16K cache-miss prefills take 170–215 s.
-> 7. **2026-12-13 corollary — the structural fix for the prefill ceiling (§9):** Gemma's 88 tok/s is *FLOP-bound*, not bandwidth- or flag-bound (~2.1 TFLOP/s ≈ 46% of FP32 peak, and MLX ties it exactly). The only lever left is **fewer FLOPs per token**, i.e. a **sparse mixture-of-experts model**. Measured: **Qwen4-33B-A3B (33B total, ~3B active) prefills at 224–237 tok/s — 2.6× Gemma — and decodes 2× faster (31.9 vs 16.0 tok/s with its own MTP head)**, fitting in 11.48 GiB wired. Cost: 8K context (not 128K), no vision projector, and ~1.2 GiB more RAM than the machine can spare without swap.
+> 7. **2026-12-13 corollary — the structural fix for the prefill ceiling (§9):** Gemma's 88 tok/s is *FLOP-bound*, not bandwidth- or flag-bound (~2.1 TFLOP/s ≈ 46% of FP32 peak, and MLX ties it exactly). The only lever left is **fewer FLOPs per token**, i.e. a **sparse mixture-of-experts model**. Measured: **Qwen4-33B-A3B (33B total, ~3B active) prefills at 224–237 tok/s — 2.6× Gemma — and decodes 2× faster (31.9 vs 16.0 tok/s with its own MTP head)**, fitting in 11.48 GiB wired. Follow-up 2026-12-15 (§9.8): at a 14 GiB wired limit it sustained a **96,926-token prompt at 162 tok/s prefill / 19.5 tok/s decode** — so context is ~100 K, not 8 K, and the CPU-attention decay predicted in §9.5 did not materialise. Remaining costs: no vision projector, swap in active use, no headroom for other apps. **Real-session check (§9.9, 2026-12-15):** wired into OpenCode at 96 K, the engine prefilled a 14,749-token agent prompt at 164.6 tok/s — **89.6 s before the first token** — then decoded at 14–18 tok/s; MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code.
 
 ---
 
@@ -296,7 +296,7 @@ So there are exactly two levers:
 | Load to ready | — | 22 s cold, **6 s** warm cache | — |
 | GPU wired | 10,268–10,286 MiB | **11.48 GiB** (752,673 pages) | +1.2 GiB |
 | Swap in use | ~0 | **0.91 GB**, `memory_pressure` 10% free | — |
-| Context | **128 K** | **8 K tested**, untested above | −16× |
+| Context | **128 K** | **≈100 K** — 96,926 tokens verified (§9.8) | −1.3× |
 | Vision | ✅ mmproj + image tokens | ✗ no mmproj in this repo | — |
 
 Prefill was flat across the prompt lengths tested (15 tokens to 2.7 K) and unchanged by speculation (210–237 tok/s in every configuration). Whether it stays flat past 8 K is untested — see §9.5 and the §8A.4 contrast.
@@ -337,10 +337,10 @@ This is measurable in the shape of the results and explains all four anomalies i
 
 **Consequences for this machine:**
 
-- **Context growth will cost more here than on Gemma.** The CPU-side attention term is O(position) and executes without SIMD-friendly batching. §8A.4 measured a ~25% prefill-rate decay by 15 K position *with* Metal FA working; with the attention path on CPU the decay should be steeper. **This is a prediction, not a measurement** — this run only verified 8 K, and that is precisely why 8 K rather than 16 K was adopted for the MoE.
-- **No RAM or flag change fixes it.** Raising `iogpu.wired_limit_mb` adds space for weights, not for this; `--flash-attn`, `-ctk/-ctv`, `-ub` and thread count do not move the op back to the GPU. Only a ggml/Metal kernel that supports this architecture's attention (the `indexer`/hybrid path — the log's `blk.40.indexer.*` tensors hint at the likely culprit) closes it.
+- **Context growth is cheap here — the §9.5 prediction was wrong (measured 2026-12-15, §9.8).** The CPU-side attention term was expected to decay steeply with position. It did not: prefill fell only 183.0 → 171.8 → 162.4 tok/s at 9.6 K → 38.5 K → 96.9 K, and decode 22.2 → 21.6 → 19.5 tok/s. The reason is architectural, not kernel luck: only **11 of 41 layers are full-attention** (`recurrent_layers` marks the other 29 recurrent, `full_attention_interval = 4`), so KV grows at ~33 KiB/token rather than the ~1 MiB/token a dense model of this width would need, and the `indexer.top_k = 2048` cap bounds attention work per token.
+- **No RAM or flag change fixes the CPU attention path.** Raising `iogpu.wired_limit_mb` adds space for weights and KV, not for this; `--flash-attn`, `-ctk/-ctv`, `-ub` and thread count do not move the op back to the GPU. Only a ggml/Metal kernel that supports this architecture's attention (the `indexer`/hybrid path) closes it.
 - **It reframes the headroom.** The 1.42 TFLOP/s figure in §9.4 is a *combined* GPU+CPU number. The GPU is not the binding constraint at 236 tok/s; the CPU attention pass and the host↔device handoff are. Any future b13171-class build that enables FA for this arch should improve both prefill and decode without touching the model — that is the cheapest remaining win on this hardware, and it is upstream's to ship.
-- **Practical setting while it lasts:** leave `-fa on` harmlessly, expect single-slot-only serving (the CPU attention pass is not parallel across slots), and keep context at 8 K.
+- **Practical setting while it lasts:** leave `-fa on` harmlessly, expect single-slot-only serving (the CPU attention pass is not parallel across slots), and size context to available wired RAM — 8 K at the old 12 GiB cap, up to ~100 K once `iogpu.wired_limit_mb` is 14 GiB (§9.8).
 
 ### 9.6 The mechanism worth stealing from §7, and the costs
 
@@ -349,7 +349,7 @@ This is measurable in the shape of the results and explains all four anomalies i
 Costs, all measured or observed on this run:
 
 - **Memory is at the wall.** 11.48 GiB of a 12,288 MiB wired cap (96%), plus 912 MB of swap and 10% memory_pressure. Stable across 10+ load/unload cycles with no OOM, but there is no headroom: a browser open during a run would push it over.
-- **Context collapses.** 8 K tested; the model allocates up to ~12 GiB for weights alone, so 128 K is not available at any quant that fits.
+- **Context is ~100 K, not 8 K — but it costs the whole machine.** The 8 K figure came from the first run at the 12,288 MiB wired cap. At 14,336 MiB a 102,400-token allocation loads and a 96,926-token prompt completes (§9.8); KV grows at only ~33 KiB/token because 29 of 41 layers are recurrent. The price is that wired memory sits at 14.3 GiB of a 14 GiB cap, free RAM drops to ~60 MB, and swap is 1.3–2.0 GB in active use — this configuration cannot coexist with a browser.
 - **The KV/attention path executes on CPU** (§9.5), so every number above is pre-FA and CPU-attention-bound — the gap to Gemma is a floor, not a ceiling.
 - **Speculation is model-specific in both directions.** MTP n-max 3: +40% (82% acceptance). `ngram-simple`/`ngram-map-k`: **−13%** (14% acceptance). Draftless n-gram lookup, which looks attractive on paper for code, is a net loss on this model. The MTP tensors ship inside the GGUF (~7 MB at IQ2) but are wired in only when `--spec-type draft-mtp` is passed — otherwise llama.cpp logs all 30-odd `blk.40.*` tensors as "unused tensor … ignoring".
 - **It is a thinking model.** Output arrives as `reasoning_content` before `content`; with a small `max_tokens` the budget is consumed by reasoning and `content` returns empty. Budget accordingly.
@@ -361,6 +361,80 @@ Costs, all measured or observed on this run:
 - **The MoE takes prefill-heavy work**: long-document ingest, repo-wide refactors, RAG extraction, bulk summarisation — 2.6× faster to process input, 2× faster to finish, at the cost of context and 1.2 GiB of RAM.
 - **Calibration point for "how big can this machine go":** 33 B total / 3 B active at IQ2_XXS with a Q2_0 engram is approximately the largest sparse model that fits a 16 GiB M4 — and it only fits because the engram is index-spilled, not resident.
 
+### 9.8 Long context at 14 GiB: 100 K is possible (2026-12-15)
+
+The §9 run used the default 12,288 MiB `iogpu.wired_limit_mb`, which forced 8 K. Raising it to **14,336 MiB (14 GiB)** via `sysctl iogpu.wired_limit_mb=14336` changed the picture entirely.
+
+Setup: same model and engram, `-ngl 99 -c 102400 -fa on -t 8 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 3`, f16 KV (no `-ctk/-ctv` quantisation). Load to `/health` 200: **22 s**. `load_model: n_slots = 1, n_ctx_slot = 102400`.
+
+| prompt tokens | prefill tok/s | prefill wall time | decode tok/s |
+|---|---:|---:|---:|
+| 15 | — | ~1 s | 22.9 |
+| 9,625 | **183.0** | 52.6 s | 22.23 |
+| 38,498 | **171.8** | 224 s | 21.55 |
+| 96,926 | **162.4** | 597 s | 19.53 |
+
+No truncation, no error, server alive at the end. Prefill decays **11%** across a 10× prompt-length increase, decode **12%** — the opposite of the steep CPU-attention decay §9.5 predicted.
+
+Why the prediction failed: this is a hybrid architecture. `recurrent_layers` marks only 11 of 41 layers as full attention (`full_attention_interval = 4`, plus the MTP layer); the other 29 carry a constant-size recurrent state. With `head_count_kv = 2`, `key_length = value_length = 256`, KV costs `2 × 2 × 256 × 2 B = 2 KiB` per token per full-attention layer → **22 KiB/token**, plus ~11 KiB/token of `indexer` state (`indexer.head_count = 4`, `key_length = 128`) ≈ **33 KiB/token**. At 96.9 K that is ~3.1 GiB, which matches the measured wired growth from 11.48 → 14.31 GiB. `indexer.top_k = 2048` also caps per-token attention work regardless of position.
+
+Memory at 96.9 K: wired **960,352 pages = 14.31 GiB** (against the 14,336 MiB cap — 99.7% of it), free pages ~3,900 (**62 MB**), compressor ~4.6 GiB, swap 1.3–2.0 GB of a 2–3 GB file. Stable through three sequential requests totalling 145 K prompt tokens.
+
+Practical reading:
+
+- **100 K context works on a 16 GiB M4** with this model at IQ2_XXS + Q2_0 engram, provided the wired limit is 14 GiB and nothing else of size is running. It is not a comfortable configuration: free RAM is measured in megabytes and swap is permanently in use.
+- **`-ctk q8_0 -ctv q8_0` would buy ~1.5 GiB** of headroom at 100 K (halving the 3.1 GiB KV) and, per §9.5 point 4, costs nothing in speed on this build because the FA kernel is not in play anyway. Untested here, but it is the obvious next lever if 128 K is the goal.
+- **128 K is arithmetically close but not demonstrated**: 131,072 tokens needs ~4.2 GiB of KV versus the ~3.1 GiB that fits, so it would require KV quantisation plus accepting zero headroom.
+
+### 9.9 Real agent session at 96 K: where the time actually goes (2026-12-15)
+
+Configuration in force: engine `~/.llama/engines/llama-server-b13171/` (b13171, `88405c1af`), launched by `~/.llama/serve-qwen4-33b.sh` as
+
+```
+-m Qwen4-33B-A3B-Pruned-IQ2_XXS.gguf --ple engram/Qwen4-35B-A3B-engram-Q2_0.gguf_file
+-ngl 99 -c 102400 -ctk f16 -ctv f16 -fa on -t <P-cores> -b 2048 -ub 512 -np 1
+--jinja --spec-type draft-mtp --spec-draft-n-max 3 --alias qwen4-33b-a3b
+```
+
+with `iogpu.wired_limit_mb = 14336`. Clients (`~/.config/opencode/opencode.json`, `~/.config/little-coder/models.json`) cap context at 96,000 and output at 16,384.
+
+The session is an OpenCode "Greeting" session, 23:00:20–23:22:00, four user turns and five assistant turns, model `llamacpp/qwen4-33b-a3b`. Every figure below is a llama-server `print_timing` line from `~/.llama/logs/qwen4-33b.log` — server-side, not client wall clock.
+
+| turn | prompt tokens | prefill | prefill time | decode tokens | decode rate | MTP acceptance |
+|---|---:|---:|---:|---:|---:|---:|
+| "hello" | 14,749 | 164.6 t/s | 89.6 s | 65 | 16.3 t/s | 35.5% |
+| "how does a MOSFET work?" | 27 | 39.1 t/s | 0.7 s | 3,225 | 15.9 t/s | 35.5% |
+| "do mosfets suffer from leak?" | 27 | 43.2 t/s | 0.6 s | 1,429 | 14.2 t/s | 27.4% |
+| "what happens above breakdown voltage?" | 159 | 93.2 t/s | 1.7 s | 10,880 | 15.9 t/s | 28.8% |
+| follow-up after tool call | 11,570 | 161.6 t/s | 71.6 s | 745 | 17.7 t/s | 38.8% |
+
+Three findings the controlled benchmarks did not show.
+
+**1. The agent's own system prompt dominates first-token latency.** The 14,749-token prompt (tool schemas + instructions) took **89.6 s** to prefill; the reply that followed was 65 tokens in 4.0 s. End to end, saying "hello" cost 98 s. In agentic use the binding cost is prefill, not decode — which is precisely the axis §9.4's 2.6× advantage improves.
+
+**2. Real decode is 14–18 t/s, not the 19.5–22.8 t/s of the isolated tests.** Two causes: contexts of 3–11 K put more work through the CPU attention path every step (§9.5), and MTP acceptance collapses on prose — 82% on repetitive code, **27–39%** here.
+
+**3. MTP is a net loss on prose.** Same prompt both ways (free-form MOSFET explanation, 256 tokens, temp 0.7, `cache_prompt: false`):
+
+| speculation | decode | wall |
+|---|---:|---:|
+| `--spec-type draft-mtp --spec-draft-n-max 3` | 21.15 t/s | 17.8 s |
+| none | **22.80 t/s** | **11.5 s** |
+
+−7% decode and +55% wall time. The MTP head earns its keep only where output repeats its input (code edits, refactors: 82% acceptance, +40%). For chat and agent work the flag should be dropped from the serve script.
+
+Memory while the engine was resident and had just processed a 14.7 K prompt:
+
+```
+wired   14.64 GiB of a 14,336 MiB cap
+free    55 MB
+swap    4.9 GB in use (macOS grew the swap file past its initial 2 GB)
+```
+
+After unload: wired 1.40 GiB, free 2.79 GB, swap 909 MB. The engine costs the whole machine while it runs — 96 K is an analysis configuration, not a background resident.
+
+Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.7 minutes.
+
 ## 10. Caveats
 
 - Single machine, batch-1, greedy decoding; all figures are medians of 2 runs unless the log provides a distribution.
@@ -370,8 +444,11 @@ Costs, all measured or observed on this run:
 - Log-based session analysis (§3) covers 59 timed request pairs; prompt text is not recorded by llama-server, so individual sessions are matched by shape (prompt size, generation length, position), not by content.
 - §8A data is production-log telemetry (2026-12-10), not a controlled sweep: long-context prefill/decode rates are quoted with their slot/cache state because contention (other slot prefilling, mem captures) moves them by up to an order of magnitude; task→session matching uses slot-params signatures and DB timestamps as in §3.
 - §9's MoE numbers are single timed `/completion` requests rather than medians of 2, on a machine at 96% of its wired cap with swap active — treat them as ±5%. Prefill was reproduced across 6 configurations (210–237 tok/s), decode across 7 (§9.4 table), so the 2.6× / 2× ratios are robust even though individual figures are single-run.
-- §9 context behaviour above 8 K is **untested**, and the CPU-attention finding (§9.5) predicts it degrades faster than Gemma's §8A.4 curve. Do not assume 16 K or 32 K works on this box.
+- §9 context behaviour above 8 K was verified on 2026-12-15 (§9.8, up to 96,926 tokens at a 14 GiB wired limit), so the earlier "untested above 8 K" caveat is superseded; §9.5's predicted steep decay did not occur. What remains unverified is 128 K, and whether the 14 GiB configuration stays stable over hours rather than three requests.
+- §9.8's memory figures come from `vm_stat` sampling after each request, not a continuous poller; transient peaks during prefill are not captured.
 - §9 used llama.cpp b13171 (`~/.llama/engines/llama-server-b13171/`), not the b11425 used for §1–§8A; b11425 has no `--ple`/`--shard` and cannot load this model at all, so the two halves of this report are not engine-identical.
+- §9.9 is a single real session (4 user turns, 5 assistant messages, one user, one workload mix). The prefill/decode rates are server-side `print_timing` values and therefore exact for those requests, but the mix is not a distribution and should not be read as an average agentic workload.
+- The §9.9 memory sample (14.64 GiB wired, 55 MB free, 4.9 GB swap) was taken with the engine resident after a 14.7 K-token prefill, not during a continuous poll; the post-unload figures (1.40 GiB wired, 909 MB swap) are the same machine minutes later.
 
 ## Appendix — artifacts
 

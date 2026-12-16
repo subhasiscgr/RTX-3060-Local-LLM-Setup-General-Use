@@ -31,6 +31,7 @@ The files do not all carry the same weight. When they disagree, use this order:
 | Why the context/expert-cache decisions were made | [`prefill.md`](prefill.md) |
 | Artifact/quality details for the 27B test model | [`qwen27b.md`](qwen27b.md) |
 | Local LLM on budget Apple Silicon (M4, 16 GB unified) | [`mac_bench.md`](mac_bench.md) |
+| Security review of autonomous AI agents | [`agent_security_risks_general.md`](agent_security_risks_general.md) |
 | The GTX 970 VM appliance | [`minicpm.md`](minicpm.md) |
 | Small-model failure analysis (MiniCPM5-2B selection evidence) | [`small_model_failure.md`](small_model_failure.md) |
 | The 2026-11-16 freeze and boot-loader incident | [`nvunlock_freeze.md`](nvunlock_freeze.md) |
@@ -218,7 +219,7 @@ example of `UD-Q4_K_XL`; distinctions and references.
 
 **Purpose / utility:** measured evidence for running local LLMs on a budget Apple machine —
 an M4 base (`Mac16,10`) with 16 GB unified memory and the GPU wired cap raised to
-12,288 MiB. Its central lesson: **budget Apple hardware is far less forgiving than budget
+12,288 MiB (14,336 MiB for the sparse MoE). Its central lesson: **budget Apple hardware is far less forgiving than budget
 PC hardware** for local LLM inference. The PC reference host (RTX 3060 12 GB, 46 GiB RAM)
 tolerates the mixed-quant Swift Qwen 27B IQ3_XXS at 31.9 tok/s decode (MTP on, 16K); the
 16 GB M4, with one shared pool and a hard wired cap, runs the same artifact at 4.5 tok/s,
@@ -238,10 +239,13 @@ opencode-mem phantom-workload incident, non-flat long-context prefill); and the
 (~46% of FP32 peak, MLX ties it exactly), and the lever that works is fewer FLOPs per
 token: a pruned sparse MoE, `Qwen4-33B-A3B` (~3 B of 33 B params active, IQ2_XXS) with an
 index-spilled Q2_0 engram, prefills at 224–237 tok/s (2.6× Gemma) and decodes at
-31.9 tok/s with its own MTP head (2×), fitting 11.48 GiB wired — at the cost of 8 K
-context only, no vision, a CPU-side attention path (Metal FlashAttention unsupported for
-this arch), 96% wired-cap use plus swap, and llama.cpp b13171 (b11425 cannot load the
-engram). 33 B total / 3 B active is roughly the largest sparse model a 16 GiB M4 fits.
+31.9 tok/s with its own MTP head (2×).
+
+**Critical updates from 2026-12-15 (§9.8–9.9):**
+- The sparse MoE **sustains ~100 K context** (96,926 tokens verified at 162 tok/s prefill / 19.5 tok/s decode) when `iogpu.wired_limit_mb = 14,336` (14 GiB). Context is ~100 K, not 8 K.
+- CPU-attention decay predicted in §9.5 **did not materialize**: prefill falls only 11% across a 10× prompt increase (183 → 162 tok/s), decode 12% (22.2 → 19.5 tok/s). Only 11 of 41 layers are full-attention; `indexer.top_k = 2048` caps per-token work.
+- **Real agent session at 96 K (§9.9):** OpenCode "Greeting" session with 14,749-token system prompt prefilled at 164.6 tok/s — **89.6 s before first token** — then decoded at 14–18 tok/s. MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code (82% acceptance).
+- **Cost:** wired 14.64 GiB of 14 GiB cap, free RAM ~55 MB, swap 4.9 GB active. This configuration **evicts every other app** — it cannot coexist with a browser.
 
 **Use it when:** choosing a model/quant/runtime for a 16 GB Mac, setting
 `iogpu.wired_limit_mb` and context expectations there, judging why budget Apple
@@ -249,6 +253,32 @@ Silicon needs kernel-friendly uniform quants where a budget PC does not, or deci
 whether a sparse MoE is worth its context/vision/memory costs for prefill-heavy work.
 A short Qwen-27B brief is in [`qwen27b.md`](qwen27b.md); the authoritative
 prefill/context context for the PC remains `prefill.md`.
+
+### 13. `agent_security_risks_general.md` — Security review of autonomous AI agents
+
+**Purpose / utility:** a structured threat assessment for autonomous AI agents that use
+tools, persistent memory, generated skills/plugins, and third-party tool servers. Covers
+credential/data exfiltration, supply-chain compromise, memory poisoning, privilege
+escalation, and agent-mediated attacks — with tiered imminence ratings and architectural
+defenses.
+
+**Contents:** executive summary with 4-tier threat table (Tier 1 = present: indirect prompt
+injection, credential exfiltration, supply-chain; Tier 2 = present where persistent memory
+meets untrusted input: external memory poisoning, destructive damage; Tier 3 = near-term:
+persistence via agent config, firmware persistence; Tier 4 = not imminent: neural
+consolidation poisoning, exponential detection difficulty); experimentally demonstrated
+memory poisoning (AGENTPOISON, MINJA, MemoryGraft, AMIA, ER-MIA); spyware-class data
+exposure from unprivileged agents; supply-chain vectors (packages, skills, plugins, tool
+servers); privilege/destruction/firmware risks; research hypothesis on neural consolidation
+(Sleep paradigm); agent-mediated malware conceptual model; defensive architecture (9
+principles: minimize stealable assets, isolate environment, control network, govern memory,
+secure supply chain, why approval prompts are not a boundary, reserve human approval for
+rare high-consequence actions, audit/test, consolidation auditing if adopted); imminence
+assessment table; research gaps; evidence assessment table.
+
+**Use it when:** designing or reviewing an agent deployment, setting memory/trust boundaries,
+choosing isolation strategy, evaluating tool-server risk, or writing security requirements
+for an agentic system.
 
 ---
 
