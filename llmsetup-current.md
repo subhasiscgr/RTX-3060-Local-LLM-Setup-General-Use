@@ -931,6 +931,14 @@ pipeline. Do not re-add it to the client config until that work is complete.
 
 - **Global instructions** (`AGENTS.md`): durable rules only — memory usage, tool
   preferences, safety. Do not put model-size caveats here.
+- **OpenUI plugin section in `AGENTS.md` (optional).** The global file includes an
+  **OpenUI plugin (all agents)** section telling agents to emit a fenced `openui` block for
+  visual or structured responses (one block, only the 24 allowed components,
+  `root = Root(...)` first, positional arguments, static display only), with pointers to the
+  plugin's generated prompt/spec. This section is applicable **only if the user wants and
+  installs the plugin** (local path `/home/subhasis/opencode-openui-tui`); without the plugin
+  the block is not rendered. In its current state the plugin is monochrome (no theme
+  colouring).
 - **Compact-model agent** (`general-purpose`, mode `all`): tells the model it is not a
   frontier 700B/1M-context model. Search before reasoning — two cases are mandatory
   (recent/current information, and technical terms it does not fully understand) — with a
@@ -962,6 +970,15 @@ pipeline. Do not re-add it to the client config until that work is complete.
   The sysadmin agent carries the same guarded-change rule extended to lockout risks: SSH,
   sudo, firewall, network, and service units, all validated before reload with a retained
   way back in.
+- **Tutor agent vs. LearnHarness (GUI alternative, added 2026-12-20).** For learning
+  difficult subjects, [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness)
+  is a more practical, GUI-based solution than the `rigorous-socratic-tutor` agent created
+  here. LearnHarness is an agent harness for learning (measure → plan → teach → practice)
+  with a persistent knowledge graph and a desktop app, and **natively renders LaTeX** —
+  its key advantage over the terminal tutor agent for mathematics and physics. The local
+  tutor agent remains for in-terminal use; LearnHarness is the preferred GUI tool.
+  (Math rendering is backed in its stack by `katex`, `@streamdown/math`, and
+  `micromark-extension-math`.)
 - **Privilege escalation is a prompt rule, not a footnote.** The compact-model agent and the
   sysadmin agent open with a non-optional "pkexec only" section: never run `sudo` in any
   form (`cmd`, `-n`, `-S`, `-v`, `-A`), and never put a password in a command, a pipe, a file,
