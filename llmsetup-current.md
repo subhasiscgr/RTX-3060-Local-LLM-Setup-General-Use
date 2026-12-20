@@ -931,6 +931,14 @@ pipeline. Do not re-add it to the client config until that work is complete.
 
 - **Global instructions** (`AGENTS.md`): durable rules only — memory usage, tool
   preferences, safety. Do not put model-size caveats here.
+- **OpenUI plugin section in `AGENTS.md` (optional).** The global file includes an
+  **OpenUI plugin (all agents)** section telling agents to emit a fenced `openui` block for
+  visual or structured responses (one block, only the 24 allowed components,
+  `root = Root(...)` first, positional arguments, static display only), with pointers to the
+  plugin's generated prompt/spec. This section is applicable **only if the user wants and
+  installs the plugin** (local path `/home/subhasis/opencode-openui-tui`); without the plugin
+  the block is not rendered. In its current state the plugin is monochrome (no theme
+  colouring).
 - **Compact-model agent** (`general-purpose`, mode `all`): tells the model it is not a
   frontier 700B/1M-context model. Search before reasoning — two cases are mandatory
   (recent/current information, and technical terms it does not fully understand) — with a

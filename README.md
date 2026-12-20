@@ -239,13 +239,22 @@ opencode-mem phantom-workload incident, non-flat long-context prefill); and the
 (~46% of FP32 peak, MLX ties it exactly), and the lever that works is fewer FLOPs per
 token: a pruned sparse MoE, `Qwen4-33B-A3B` (~3 B of 33 B params active, IQ2_XXS) with an
 index-spilled Q2_0 engram, prefills at 224–237 tok/s (2.6× Gemma) and decodes at
-31.9 tok/s with its own MTP head (2×).
+31.9 tok/s with its own MTP head (2×); §9A cross-reference crediting
+[`Barty-Bart/local-ai-resources`](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini)
+for the M6 Mac mini 16 GB Qwen4-35B-A3B work, with the note that the streaming 4-bit 35B
+trade is wrong on base M4 because of its low prefill; plus the explicit GGUF-vs-MLX
+rationale (MLX is faster in general, but GGUF wins when VRAM and prefill are the
+bottlenecks).
 
 **Critical updates from 2026-12-15 (§9.8–9.9):**
 - The sparse MoE **sustains ~100 K context** (96,926 tokens verified at 162 tok/s prefill / 19.5 tok/s decode) when `iogpu.wired_limit_mb = 14,336` (14 GiB). Context is ~100 K, not 8 K.
 - CPU-attention decay predicted in §9.5 **did not materialize**: prefill falls only 11% across a 10× prompt increase (183 → 162 tok/s), decode 12% (22.2 → 19.5 tok/s). Only 11 of 41 layers are full-attention; `indexer.top_k = 2048` caps per-token work.
 - **Real agent session at 96 K (§9.9):** OpenCode "Greeting" session with 14,749-token system prompt prefilled at 164.6 tok/s — **89.6 s before first token** — then decoded at 14–18 tok/s. MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code (82% acceptance).
 - **Cost:** wired 14.64 GiB of 14 GiB cap, free RAM ~55 MB, swap 4.9 GB active. This configuration **evicts every other app** — it cannot coexist with a browser.
+
+**Update 2026-12-20 (§9A, §5):**
+- Credited the M6 Mac mini 16 GB Qwen4-35B-A3B benchmark suite at `Barty-Bart/local-ai-resources` (`youtube/2026-12-20-qwen-4-16gb-mac-mini`); noted the 4-bit 35B streaming trade is **wrong on base M4** due to low prefill (~88 dense / 162–237 MoE tok/s vs M6's ~32.5 s for 40K tokens).
+- Clarified **GGUF over MLX**: MLX is generally faster, but when unified memory and prefill are the bottlenecks GGUF wins (smaller checkpoint, long context fits, prefill ties, MTP/vision retained).
 
 **Use it when:** choosing a model/quant/runtime for a 16 GB Mac, setting
 `iogpu.wired_limit_mb` and context expectations there, judging why budget Apple
