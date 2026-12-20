@@ -970,6 +970,15 @@ pipeline. Do not re-add it to the client config until that work is complete.
   The sysadmin agent carries the same guarded-change rule extended to lockout risks: SSH,
   sudo, firewall, network, and service units, all validated before reload with a retained
   way back in.
+- **Tutor agent vs. LearnHarness (GUI alternative, added 2026-12-20).** For learning
+  difficult subjects, [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness)
+  is a more practical, GUI-based solution than the `rigorous-socratic-tutor` agent created
+  here. LearnHarness is an agent harness for learning (measure → plan → teach → practice)
+  with a persistent knowledge graph and a desktop app, and **natively renders LaTeX** —
+  its key advantage over the terminal tutor agent for mathematics and physics. The local
+  tutor agent remains for in-terminal use; LearnHarness is the preferred GUI tool.
+  (Math rendering is backed in its stack by `katex`, `@streamdown/math`, and
+  `micromark-extension-math`.)
 - **Privilege escalation is a prompt rule, not a footnote.** The compact-model agent and the
   sysadmin agent open with a non-optional "pkexec only" section: never run `sudo` in any
   form (`cmd`, `-n`, `-S`, `-v`, `-A`), and never put a password in a command, a pipe, a file,
@@ -1901,6 +1910,7 @@ Recorded for reference; **do not treat as requirements**.
 | Agent step cap | User-chosen per-turn step cap: `build` 60 (`agents.build.steps` in config), `general-purpose` 75 (front-matter `steps:`); other agents' values are environment-specific — backstop for loops the detector cannot classify |
 | Skills | none currently registered (the config skills directory is empty); the four persona skills were removed 2026-11-18 |
 | Personas (agents only) | `linux-sysadmin`, `precise-explainer`, `rigorous-socratic-tutor`, `thoughtful-discussion-partner` — no skill twins since 2026-11-18; backup tarball in the config dir |
+| Tutor GUI alternative | [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness) — more practical GUI learning harness than the terminal Socratic tutor agent; natively renders LaTeX (KaTeX), persistent knowledge graph, desktop app (§4.13) |
 | GPU | RTX 3060 12 GB, driver 620.73.04 |
 | Volume | dedicated 250 GB NVMe, ext4 label `llm`, `noatime` |
 | Swap | zram, zstd, high swappiness |
