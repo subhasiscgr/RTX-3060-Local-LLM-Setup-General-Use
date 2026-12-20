@@ -1910,6 +1910,7 @@ Recorded for reference; **do not treat as requirements**.
 | Agent step cap | User-chosen per-turn step cap: `build` 60 (`agents.build.steps` in config), `general-purpose` 75 (front-matter `steps:`); other agents' values are environment-specific — backstop for loops the detector cannot classify |
 | Skills | none currently registered (the config skills directory is empty); the four persona skills were removed 2026-11-18 |
 | Personas (agents only) | `linux-sysadmin`, `precise-explainer`, `rigorous-socratic-tutor`, `thoughtful-discussion-partner` — no skill twins since 2026-11-18; backup tarball in the config dir |
+| Tutor GUI alternative | [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness) — more practical GUI learning harness than the terminal Socratic tutor agent; natively renders LaTeX (KaTeX), persistent knowledge graph, desktop app (§4.13) |
 | GPU | RTX 3060 12 GB, driver 620.73.04 |
 | Volume | dedicated 250 GB NVMe, ext4 label `llm`, `noatime` |
 | Swap | zram, zstd, high swappiness |
