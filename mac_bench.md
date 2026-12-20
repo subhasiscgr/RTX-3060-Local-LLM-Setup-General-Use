@@ -1,13 +1,13 @@
 # Mac Local-LLM Benchmark Report — Gemma 4 12B, Qwen 27B, MLX/oMLX
 
-**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A; updated 2026-12-13 — see §9, sparse MoE)
+**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A; updated 2026-12-13 — see §9, sparse MoE; updated 2026-12-20 — see §9A, M6 Mac mini cross-reference and GGUF-vs-MLX rationale)
 **Machine:** Apple M4 base (Mac16,10), 16 GB unified memory, 10-core GPU (Metal 4)
 **GPU wired cap:** `iogpu.wired_limit_mb = 12288` (raised from the ~10.9 GiB default); idle GPU accelerator memory ≈ 230 MiB
 **Nominal memory bandwidth:** ~120 GB/s (shared CPU/GPU pool — there is no separate VRAM)
 
 > **TL;DR verdict**
 > 1. On llama.cpp, Gemma 4 12B (Google QAT-Q4_0) is the production winner on this machine: **88–89 tok/s prefill, 16.0–16.3 tok/s decode with MTP, 128K context at 10.4 GiB GPU**, vision working.
-> 2. MLX (mlx-lm) **ties prefill (88.0 tok/s) but loses decode (10.1 tok/s)** — and loses MTP and vision entirely. oMLX would not change the kernel numbers.
+> 2. MLX (mlx-lm) **ties prefill (88.0 tok/s) but loses decode (10.1 tok/s)** — and loses MTP and vision entirely. oMLX would not change the kernel numbers. **Why GGUF over MLX:** MLX is generally the faster runtime, but when unified memory (VRAM) and prefill are the binding constraints, GGUF starts winning — smaller checkpoints (6.72 vs 7.90 GB here), long context inside the wired cap, and MLX's kernel edge vanishes on a dequant-bound prefill (88.0 vs 88.1 = tie); GGUF also keeps MTP + vision (see §5).
 > 3. The Qwen 3.8 27B IQ3_XXS build "fits on paper" but runs at **4.5 tok/s decode** — a dequantization wall, not a bandwidth wall — and caps out at 32K context.
 > 4. The single-digit tok/s seen in the "What is a MOSFET" session is **real but misattributed**: at the ~14–16K-token positions of a live agentic session, decode drops to ~9 tok/s (see §3). The 16 tok/s headline is a *short-context* number.
 > 5. oMLX's SSD tiering spills the **KV cache**, not the weights. It does **not** let a model larger than RAM run (see §7).
@@ -157,6 +157,17 @@ vs llama.cpp (128K ctx): prefill 88.0 vs 88.1 — **a tie**. Decode 10.08 vs 15.
 - With `model-mtp.safetensors` present, both `mlx_lm.server` and `load()` fail: `ValueError: Received 48 parameters not in model: language_model.mtp.*`. The benchmark above ran with the MTP file moved aside. **mlx-lm has no integrated-MTP path for this checkpoint** — so the single biggest llama.cpp decode advantage (+49%) is unavailable.
 - Peak memory grew 9.23 → 9.93 GB from 2K→16K tokens (~50 KB/token slope). A linear extrapolation puts 128K above the wired cap; MLX long-context at 128K was not tested and should not be assumed.
 
+### Why GGUF over MLX on this machine
+
+MLX is normally the faster runtime on Apple Silicon — fused affine-quantized matmuls, lower dispatch overhead, tighter Metal integration. That edge is real for raw kernel throughput, but it only decides the outcome when neither memory nor prefill is the binding constraint. On a 16 GB base M4, both are:
+
+- **VRAM / unified memory:** the MLX Gemma checkpoint is **7.90 GB** main (+0.81 GB MTP file that mlx-lm cannot load) versus **6.72 GB** for the Unsloth GGUF — ~1.2 GB larger. Its peak memory reaches 9.93 GB at 16K (~50 KB/token), and linear extrapolation puts 128K above the wired cap; the GGUF path holds 128K in 10.4 GiB. On a shared 16 GB pool, that footprint difference decides whether a configuration fits or swaps.
+- **Prefill:** prefill on this GPU is dequant + FP32 compute-bound (§6.1), so MLX's kernel advantage is neutralised: 88.0 vs 88.1 tok/s is a tie. When the wall is instruction throughput on unpacked weights, both runtimes hit the same ceiling, and the larger MLX weights cost the bandwidth-bound decode phase (-7% even without MTP).
+- **Capabilities that come with the GGUF path:** integrated MTP (+49% decode over llama.cpp without it), vision/audio mmproj, and a uniform QAT-aligned quant running on one fast kernel shape. mlx-lm drops the vision/audio towers and has no integrated-MTP path for this checkpoint (§5).
+- **Same pattern on larger MoE models:** on the M6 Mac mini cross-reference (§9A), MLX-side engines either refused to fit (`mlx-serve` preflight: 24.7 GB required vs 11.8 GB available), rejected the `qwen4_moe` architecture (MLX-LM, MLXcel, Jan), or ran at 4.7–9.4 tok/s (`oMLX`, `Basalt`, `QVex`) — while the GGUF-based Splash path hit 53.88 tok/s at 40K. When VRAM and prefill are the bottlenecks, GGUF + the llama.cpp-family quant/kernel path wins.
+
+**Rule of thumb:** pick MLX for raw speed when the model fits comfortably with long-context headroom; pick GGUF when unified memory is tight, long context must fit, or prefill dominates latency.
+
 **About oMLX specifically:** oMLX is a server product built *on* mlx-lm (same MLX kernels, plus continuous batching via mlx-lm's `BatchGenerator` and the tiered KV cache of §7). The oMLX binary itself was **not** installed or benchmarked here — the numbers above are upstream mlx-lm, which is what oMLX's per-token compute would execute. Expect: identical prefill/decode tok/s for a single request; differences only in (a) multi-request batching throughput, (b) prefix-restore latency from the SSD tier, (c) cold-start TTFT (reported 2–3× worse than plain mlx-lm in third-party reviews).
 
 ---
@@ -197,7 +208,7 @@ What it does **not** do is run models larger than unified memory:
 1. **Production: stay on llama.cpp Gemma 4 12B** — originally with the §2 flags (128K ctx × 1 slot); **superseded 2026-12-10** by the unified 2-slot configuration in §8A.2/§8A.5 (shared 131072 pool, 65536/slot, q8_0/q8_0, ub 1024, MTP n-max 4, cache-ram 1024). It is Pareto-optimal on this hardware: fastest prefill tie, fastest decode, 4× the context of the alternatives, vision + MTP working — provided background plugins are kept off the local engine (§8A.3).
 2. **Set expectations for agentic use:** ~9–10 tok/s decode at 14K+ positions, ~16 tok/s only near position 0. Short replies will *display* ~5 tok/s due to fixed overheads — judge sessions by wall-clock, not the readout.
 3. **Qwen 27B IQ3_XXS: keep off, or cap at 32K ctx with MTP off** if a specific task needs it. Expect 4.5 tok/s; never MTP.
-4. **Do not migrate to MLX/oMLX for speed or model-size reasons.** Revisit oMLX only for its SSD prefix persistence / continuous batching, and benchmark that restore path separately. Note mlx-lm currently cannot use this checkpoint's MTP or vision towers at all.
+4. **Do not migrate to MLX/oMLX for speed or model-size reasons on this machine.** MLX is the faster runtime in general, but here VRAM and prefill are the bottlenecks and GGUF wins: smaller checkpoint, long context fits the wired cap, prefill ties (88.0 vs 88.1), and MTP/vision are only available on the GGUF path (§5). Revisit oMLX only for its SSD prefix persistence / continuous batching, and benchmark that restore path separately. Note mlx-lm currently cannot use this checkpoint's MTP or vision towers at all.
 5. **Quantization guidance for future models on Metal:** prefer uniform, kernel-friendly formats (Q4_0-class, QAT when available) over mixed imatrix soups at similar bpw; keep K/V cache types identical; keep ubatch ≥ 1024 if vision is used.
 
 ## 8A. Addendum (2026-12-10) — parallel sessions, unified KV, the opencode-mem incident, long-context prefill
@@ -435,6 +446,14 @@ After unload: wired 1.40 GiB, free 2.79 GB, swap 909 MB. The engine costs the wh
 
 Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.7 minutes.
 
+## 9A. Cross-reference: Qwen4-35B-A3B on a 16 GB M6 Mac mini (2026-12-20) — credit and M4 caveat
+
+**Credit:** the Qwen 4 / 16 GB Mac mini work cross-referenced here is published by Barty-Bart at [local-ai-resources — `youtube/2026-12-20-qwen-4-16gb-mac-mini`](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini). It tests 31 engines on a stock **16 GB Apple M6 Mac mini** (256 GB SSD, macOS 27.0, no memory hacks) running **Qwen4-35B-A3B (4-bit, ~30 GiB on disk including the 20.5 B per-layer embedding lookup table)**. Two engines cleared its "Golden Four" (40+ tok/s, 40K fresh input, 72/72 ordered retrieval): **Splash 1.8.2** with Unsloth `UD-IQ4_XS` + DFlash2 at **53.88 tok/s (40K)** and **43.36 tok/s (100K)**, using the built-in `--ple-memory` / `--expert-memory`, `--kv-format nvfp4`, `--state-format bf16`, `--reasoning-effort none` flags; and **Sushi** with custom STQ 4 bpw + MTP at 50.06 tok/s. The linked folder also documents why each of the other 29 engines failed or timed out (VRAM walls, `qwen4_moe` loader rejections, SSD-streaming engines, timeouts).
+
+**This is not our machine, and on the base M4 this is the wrong side of the trade — because M4's prefill is low.** The M6 recipe trades prefill latency and RAM headroom for a 4-bit 35B-class model: the 20.5 B embedding/PLE table and expert pool are streamed from an mmap/SSD-backed store, and DFlash2 recovers decode speed only after the prompt has been ingested. That trade pays on M6 because its prefill is fast — 40.8K fresh tokens ingest in ~32.5 s (Splash median first word) and 100K in ~80 s. On the base M4 the prefill ceiling is ~88 tok/s dense / 162–237 tok/s sparse MoE (§6.1, §9.1): the same 40K prompt costs ~3–4 minutes (and 100K ~7–10 minutes) before decoding starts, on top of 10+ GiB of weights/PLE that do not fit the 12–14 GiB wired cap and must stream. Paying that prefill/streaming penalty to win decode-and-quality is the wrong side of the trade on M4. **On base M4 the answer remains §9's resident pruned `Qwen4-33B-A3B` IQ2_XXS + Q2_0 engram** (224–237 tok/s prefill, ~100K context at 14 GiB wired); use the linked M6 work when you have M6-class prefill. It is also another data point for the §5 GGUF-vs-MLX rule: on the M6, MLX-side engines either refused to fit, rejected `qwen4_moe`, or ran at 4.7–9.4 tok/s, while the GGUF-based Splash path was fastest.
+
+---
+
 ## 10. Caveats
 
 - Single machine, batch-1, greedy decoding; all figures are medians of 2 runs unless the log provides a distribution.
@@ -456,9 +475,11 @@ Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.
 - MLX model copy (8.2 GB): `…/sweep/gemma4-12b-qat-mlx/` — note this is in a temp directory macOS may purge; move it to keep it. `model-mtp.safetensors` name restored after benchmarking (mlx-lm refuses to start with it present under that name).
 - Engines: `~/.llama/serve-gemma12b.sh` (:8008), `~/.llama/serve-qwen27b.sh` (:8090); logs in `~/.llama/logs/`.
 - §9 artifacts: model + engram + loader in `~/.llama/models/qwen4-33b-pruned/` (`Qwen4-33B-A3B-Pruned-IQ2_XXS.gguf`, `engram/Qwen4-35B-A3B-engram-Q2_0.gguf_file`, `serve.sh`, `BENCH.md`, `STATE.md`, `serve-mtp3-final.log`); engine `~/.llama/engines/llama-server-b13171/` (b13171, side-by-side with the b11425 engine); server on :8081.
+- §9A credit / external reference: [Barty-Bart/local-ai-resources — youtube/2026-12-20-qwen-4-16gb-mac-mini](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini) (M6 Mac mini 16 GB, Qwen4-35B-A3B, Splash/Sushi results, all 31 engines).
 
-## Sources (oMLX SSD-tier claims, §7)
+## Sources
 
+- §9A credit — M6 Mac mini 16 GB Qwen4-35B-A3B benchmark suite (31 engines, Splash/Sushi): https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini
 - oMLX project README (two-tier hot RAM / cold SSD KV, safetensors blocks, restore after restart): https://github.com/jundot/omlx
 - "Hot RAM, Cold SSD: How oMLX's Tiered KV Cache Makes an 8 GB Mac Act Bigger" — https://www.hellodk.io/omlx-tiered-ssd-cache
 - "oMLX on Apple Silicon in 2026" (FAQ: weights must fit in unified memory in full): https://runaihome.com/blog/omlx-apple-silicon-llm-inference-review-2026

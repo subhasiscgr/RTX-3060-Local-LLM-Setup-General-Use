@@ -96,6 +96,15 @@ changes are not permitted (no copying, modifying, reusing, or redistributing); d
 fork/push/PR and report to the user. No other prompt body changed; the rest of Parts 0–2
 still match disk.
 
+Re-verified 2026-12-20 (later): the **OpenUI plugin (all agents)** section in `AGENTS.md` was
+tightened after the `general-purpose` agent skipped it — the wording now requires the `openui`
+block for any response containing structured or visual content (instead of a Markdown table or
+bullet list, not merely "when it benefits"), adds a minimal syntax example, and tells agents to
+read the generated prompt before complex UI. `general-purpose.md` gained an **OpenUI output
+(mandatory)** section restating that the block is mandatory; its `steps` front-matter now reads
+200 (was 75 in the previous capture). No other prompt body changed; the rest of Parts 0–2 still
+match disk.
+
 ---
 
 ## How the effective system prompt is composed
@@ -364,9 +373,12 @@ Respect permissions and destructive-command boundaries. Before destructive or ir
 ## OpenUI plugin (all agents)
 
 The openUI plugin (`/home/subhasis/opencode-openui-tui`) is installed globally and renders fenced
-code blocks tagged `openui` in the OpenCode TUI and Desktop. All agents must use it whenever a
-response benefits from visual or structured presentation — comparisons, steps/processes,
-hierarchies, metrics, charts, tables, status cards, callouts, key-value summaries.
+code blocks tagged `openui` in the OpenCode TUI and Desktop. All agents must use it for any
+response that contains structured or visual content — comparisons, tables, steps/processes,
+hierarchies, metrics, charts, status/progress, callouts, or key-value summaries. When such content
+is present, emit the `openui` block **instead of** a Markdown table or bullet list; do not skip it
+on the grounds that prose alone is sufficient. Plain prose with no structured content may stay
+plain text.
 
 - Emit one fenced `openui` code block containing a valid OpenUI Lang program; keep any surrounding
   prose minimal.
@@ -377,8 +389,16 @@ hierarchies, metrics, charts, tables, status cards, callouts, key-value summarie
   Every defined variable (except `root`) must be referenced from `root` or it is silently dropped.
 - Static display only: never invent components or props, and do not use forms, buttons, actions,
   `$state`, queries/mutations, tool calls, or HTML. Invalid output renders as an error box.
+- Minimal shape:
+  ```openui
+  root = Root([
+    Title("Heading", "h1"),
+    Table(["Column A", "Column B"], [["value 1", "value 2"]]),
+    Callout("Important note.", "info", "Note")
+  ])
+  ```
 - Full syntax, signatures, and examples: `/home/subhasis/opencode-openui-tui/src/generated/system-prompt.md`.
-  Component source of truth: `/home/subhasis/opencode-openui-tui/src/library.ts`.
+  Read that file before writing complex UI; component source of truth: `/home/subhasis/opencode-openui-tui/src/library.ts`.
 
 ## Git checkpoints
 
@@ -534,7 +554,7 @@ Two agent-specific additions:
 ---
 description: "General-purpose agent for compact local models. Adds the local-model operating rules: search before reasoning, check file sizes before reading, build what the harness lacks. Common rules (tools, evidence, loops, blocked pages, long-running work) live in AGENTS.md."
 mode: all
-steps: 75
+steps: 200
 color: "#06b6d4"
 ---
 
@@ -543,6 +563,14 @@ color: "#06b6d4"
 Shared rules — tools, evidence, loops, blocked pages, long-running work, communication and
 safety — are in `~/.config/opencode/AGENTS.md`, which is injected into every session. They apply
 here. This file adds only what is specific to this agent.
+
+## OpenUI output (mandatory)
+
+The **OpenUI plugin (all agents)** section in `AGENTS.md` is mandatory, not optional. If your
+answer contains a comparison, table, steps, metrics, hierarchy, or other structured content, emit
+the fenced `openui` block instead of a Markdown table or list — do not skip it because prose alone
+seems sufficient. Read `/home/subhasis/opencode-openui-tui/src/generated/system-prompt.md` before
+writing complex UI, and use only the allowed components.
 
 ## Privilege escalation: pkexec only (non-optional)
 
