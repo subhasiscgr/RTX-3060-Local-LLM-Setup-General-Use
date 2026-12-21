@@ -1,18 +1,19 @@
 # Mac Local-LLM Benchmark Report — Gemma 4 12B, Qwen 27B, MLX/oMLX
 
-**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A; updated 2026-12-13 — see §9, sparse MoE; updated 2026-12-20 — see §9A, M6 Mac mini cross-reference and GGUF-vs-MLX rationale)
+**Date:** 2026-12-09 (updated 2026-12-10 — see Addendum §8A; updated 2026-12-13 — see §9, sparse MoE; updated 2026-12-21 — see §9.10, 64 K cap, and §10, Splash Qwen4-35B-A3B)
 **Machine:** Apple M4 base (Mac16,10), 16 GB unified memory, 10-core GPU (Metal 4)
 **GPU wired cap:** `iogpu.wired_limit_mb = 12288` (raised from the ~10.9 GiB default); idle GPU accelerator memory ≈ 230 MiB
 **Nominal memory bandwidth:** ~120 GB/s (shared CPU/GPU pool — there is no separate VRAM)
 
 > **TL;DR verdict**
 > 1. On llama.cpp, Gemma 4 12B (Google QAT-Q4_0) is the production winner on this machine: **88–89 tok/s prefill, 16.0–16.3 tok/s decode with MTP, 128K context at 10.4 GiB GPU**, vision working.
-> 2. MLX (mlx-lm) **ties prefill (88.0 tok/s) but loses decode (10.1 tok/s)** — and loses MTP and vision entirely. oMLX would not change the kernel numbers. **Why GGUF over MLX:** MLX is generally the faster runtime, but when unified memory (VRAM) and prefill are the binding constraints, GGUF starts winning — smaller checkpoints (6.72 vs 7.90 GB here), long context inside the wired cap, and MLX's kernel edge vanishes on a dequant-bound prefill (88.0 vs 88.1 = tie); GGUF also keeps MTP + vision (see §5).
+> 2. MLX (mlx-lm) **ties prefill (88.0 tok/s) but loses decode (10.1 tok/s)** — and loses MTP and vision entirely. oMLX would not change the kernel numbers.
 > 3. The Qwen 3.8 27B IQ3_XXS build "fits on paper" but runs at **4.5 tok/s decode** — a dequantization wall, not a bandwidth wall — and caps out at 32K context.
 > 4. The single-digit tok/s seen in the "What is a MOSFET" session is **real but misattributed**: at the ~14–16K-token positions of a live agentic session, decode drops to ~9 tok/s (see §3). The 16 tok/s headline is a *short-context* number.
 > 5. oMLX's SSD tiering spills the **KV cache**, not the weights. It does **not** let a model larger than RAM run (see §7).
 > 6. **2026-12-10 corollaries (§8A):** (a) 2 parallel slots initially *hurt* — non-unified slots lose prefix affinity (cache=0 full re-prefills) and a long prefill on one slot starves decode on the other (0.07–2 tok/s); fixed with a **unified KV pool** (131072 pool, 65536/slot limit, GPU 10,268 MiB). (b) **opencode-mem auto-capture** was silently issuing 16K-prompt structured-output calls to the local Gemma on session idle (180 s timeouts ×3, orphaned generations) — disabled. (c) Prefill at 15K+ context is **not flat**: incremental prefill falls to ~62–68 tok/s and full 15–16K cache-miss prefills take 170–215 s.
-> 7. **2026-12-13 corollary — the structural fix for the prefill ceiling (§9):** Gemma's 88 tok/s is *FLOP-bound*, not bandwidth- or flag-bound (~2.1 TFLOP/s ≈ 46% of FP32 peak, and MLX ties it exactly). The only lever left is **fewer FLOPs per token**, i.e. a **sparse mixture-of-experts model**. Measured: **Qwen4-33B-A3B (33B total, ~3B active) prefills at 224–237 tok/s — 2.6× Gemma — and decodes 2× faster (31.9 vs 16.0 tok/s with its own MTP head)**, fitting in 11.48 GiB wired. Follow-up 2026-12-15 (§9.8): at a 14 GiB wired limit it sustained a **96,926-token prompt at 162 tok/s prefill / 19.5 tok/s decode** — so context is ~100 K, not 8 K, and the CPU-attention decay predicted in §9.5 did not materialise. Remaining costs: no vision projector, swap in active use, no headroom for other apps. **Real-session check (§9.9, 2026-12-15):** wired into OpenCode at 96 K, the engine prefilled a 14,749-token agent prompt at 164.6 tok/s — **89.6 s before the first token** — then decoded at 14–18 tok/s; MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code.
+> 7. **2026-12-13 corollary — the structural fix for the prefill ceiling (§9):** Gemma's 88 tok/s is *FLOP-bound*, not bandwidth- or flag-bound (~2.1 TFLOP/s ≈ 46% of FP32 peak, and MLX ties it exactly). The only lever left is **fewer FLOPs per token**, i.e. a **sparse mixture-of-experts model**. Measured: **Qwen4-33B-A3B (33B total, ~3B active) prefills at 224–237 tok/s — 2.6× Gemma — and decodes 2× faster (31.9 vs 16.0 tok/s with its own MTP head)**, fitting in 11.48 GiB wired. Follow-up 2026-12-15 (§9.8): at a 14 GiB wired limit it sustained a **96,926-token prompt at 162 tok/s prefill / 19.5 tok/s decode** — so context is ~100 K, not 8 K, and the CPU-attention decay predicted in §9.5 did not materialise. Remaining costs: swap in active use, no headroom for other apps; vision works via Unsloth's mmproj with the prune but is disabled in the 64 K config (§9.10). **Real-session check (§9.9, 2026-12-15):** wired into OpenCode at 96 K, the engine prefilled a 14,749-token agent prompt at 164.6 tok/s — **89.6 s before the first token** — then decoded at 14–18 tok/s; MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code. **Stable operating point (§9.10, 2026-12-21):** with the vision projector disabled (frees 858 MiB disk / ~1.1 GB GPU) the cap is **64 K context** (`CTX=65536`); 96 K thrashed with vision and would still be ~15.2 GB without it.
+> 8. **2026-12-21 — Splash Qwen4-35B-A3B (§10):** the full **23.4 GB** Unsloth `UD-IQ2_XXS` checkpoint (PLE table + routed experts streamed from SSD) + DFlash2 draft fits this 16 GB M4 under Splash 1.9.1 at **128 K text-only / 64 K vision** with `--expert-memory 5400M`. Controlled 128 K profile: **344–352 tok/s prefill** at 8.25 K and 49.6 K prompt tokens (TTFT 23.5 s / 144.0 s), prefix reuse TTFT **0.30 s**, steady free-prose decode **26.3 tok/s**. In real LearnHarness chats: warm turns **28.5 vs 17.1 tok/s wall** for the 33B llama.cpp engine (+67%), mean output **259 vs 1,373 tokens**, **0 vs 51,698 thinking chars**, and **no context-limit errors** (the 33B chat spent 1,138 s in eight output-limit failures). Setup, flags, client config and comparison tables in §10.
 
 ---
 
@@ -157,17 +158,6 @@ vs llama.cpp (128K ctx): prefill 88.0 vs 88.1 — **a tie**. Decode 10.08 vs 15.
 - With `model-mtp.safetensors` present, both `mlx_lm.server` and `load()` fail: `ValueError: Received 48 parameters not in model: language_model.mtp.*`. The benchmark above ran with the MTP file moved aside. **mlx-lm has no integrated-MTP path for this checkpoint** — so the single biggest llama.cpp decode advantage (+49%) is unavailable.
 - Peak memory grew 9.23 → 9.93 GB from 2K→16K tokens (~50 KB/token slope). A linear extrapolation puts 128K above the wired cap; MLX long-context at 128K was not tested and should not be assumed.
 
-### Why GGUF over MLX on this machine
-
-MLX is normally the faster runtime on Apple Silicon — fused affine-quantized matmuls, lower dispatch overhead, tighter Metal integration. That edge is real for raw kernel throughput, but it only decides the outcome when neither memory nor prefill is the binding constraint. On a 16 GB base M4, both are:
-
-- **VRAM / unified memory:** the MLX Gemma checkpoint is **7.90 GB** main (+0.81 GB MTP file that mlx-lm cannot load) versus **6.72 GB** for the Unsloth GGUF — ~1.2 GB larger. Its peak memory reaches 9.93 GB at 16K (~50 KB/token), and linear extrapolation puts 128K above the wired cap; the GGUF path holds 128K in 10.4 GiB. On a shared 16 GB pool, that footprint difference decides whether a configuration fits or swaps.
-- **Prefill:** prefill on this GPU is dequant + FP32 compute-bound (§6.1), so MLX's kernel advantage is neutralised: 88.0 vs 88.1 tok/s is a tie. When the wall is instruction throughput on unpacked weights, both runtimes hit the same ceiling, and the larger MLX weights cost the bandwidth-bound decode phase (-7% even without MTP).
-- **Capabilities that come with the GGUF path:** integrated MTP (+49% decode over llama.cpp without it), vision/audio mmproj, and a uniform QAT-aligned quant running on one fast kernel shape. mlx-lm drops the vision/audio towers and has no integrated-MTP path for this checkpoint (§5).
-- **Same pattern on larger MoE models:** on the M6 Mac mini cross-reference (§9A), MLX-side engines either refused to fit (`mlx-serve` preflight: 24.7 GB required vs 11.8 GB available), rejected the `qwen4_moe` architecture (MLX-LM, MLXcel, Jan), or ran at 4.7–9.4 tok/s (`oMLX`, `Basalt`, `QVex`) — while the GGUF-based Splash path hit 53.88 tok/s at 40K. When VRAM and prefill are the bottlenecks, GGUF + the llama.cpp-family quant/kernel path wins.
-
-**Rule of thumb:** pick MLX for raw speed when the model fits comfortably with long-context headroom; pick GGUF when unified memory is tight, long context must fit, or prefill dominates latency.
-
 **About oMLX specifically:** oMLX is a server product built *on* mlx-lm (same MLX kernels, plus continuous batching via mlx-lm's `BatchGenerator` and the tiered KV cache of §7). The oMLX binary itself was **not** installed or benchmarked here — the numbers above are upstream mlx-lm, which is what oMLX's per-token compute would execute. Expect: identical prefill/decode tok/s for a single request; differences only in (a) multi-request batching throughput, (b) prefix-restore latency from the SSD tier, (c) cold-start TTFT (reported 2–3× worse than plain mlx-lm in third-party reviews).
 
 ---
@@ -208,7 +198,7 @@ What it does **not** do is run models larger than unified memory:
 1. **Production: stay on llama.cpp Gemma 4 12B** — originally with the §2 flags (128K ctx × 1 slot); **superseded 2026-12-10** by the unified 2-slot configuration in §8A.2/§8A.5 (shared 131072 pool, 65536/slot, q8_0/q8_0, ub 1024, MTP n-max 4, cache-ram 1024). It is Pareto-optimal on this hardware: fastest prefill tie, fastest decode, 4× the context of the alternatives, vision + MTP working — provided background plugins are kept off the local engine (§8A.3).
 2. **Set expectations for agentic use:** ~9–10 tok/s decode at 14K+ positions, ~16 tok/s only near position 0. Short replies will *display* ~5 tok/s due to fixed overheads — judge sessions by wall-clock, not the readout.
 3. **Qwen 27B IQ3_XXS: keep off, or cap at 32K ctx with MTP off** if a specific task needs it. Expect 4.5 tok/s; never MTP.
-4. **Do not migrate to MLX/oMLX for speed or model-size reasons on this machine.** MLX is the faster runtime in general, but here VRAM and prefill are the bottlenecks and GGUF wins: smaller checkpoint, long context fits the wired cap, prefill ties (88.0 vs 88.1), and MTP/vision are only available on the GGUF path (§5). Revisit oMLX only for its SSD prefix persistence / continuous batching, and benchmark that restore path separately. Note mlx-lm currently cannot use this checkpoint's MTP or vision towers at all.
+4. **Do not migrate to MLX/oMLX for speed or model-size reasons.** Revisit oMLX only for its SSD prefix persistence / continuous batching, and benchmark that restore path separately. Note mlx-lm currently cannot use this checkpoint's MTP or vision towers at all.
 5. **Quantization guidance for future models on Metal:** prefer uniform, kernel-friendly formats (Q4_0-class, QAT when available) over mixed imatrix soups at similar bpw; keep K/V cache types identical; keep ubatch ≥ 1024 if vision is used.
 
 ## 8A. Addendum (2026-12-10) — parallel sessions, unified KV, the opencode-mem incident, long-context prefill
@@ -308,7 +298,7 @@ So there are exactly two levers:
 | GPU wired | 10,268–10,286 MiB | **11.48 GiB** (752,673 pages) | +1.2 GiB |
 | Swap in use | ~0 | **0.91 GB**, `memory_pressure` 10% free | — |
 | Context | **128 K** | **≈100 K** — 96,926 tokens verified (§9.8) | −1.3× |
-| Vision | ✅ mmproj + image tokens | ✗ no mmproj in this repo | — |
+| Vision | ✅ mmproj + image tokens | ✅ Unsloth `mmproj-F16` works with the pruned GGUF (858 MiB; disabled since 2026-12-21, §9.10) | — |
 
 Prefill was flat across the prompt lengths tested (15 tokens to 2.7 K) and unchanged by speculation (210–237 tok/s in every configuration). Whether it stays flat past 8 K is untested — see §9.5 and the §8A.4 contrast.
 
@@ -364,7 +354,7 @@ Costs, all measured or observed on this run:
 - **The KV/attention path executes on CPU** (§9.5), so every number above is pre-FA and CPU-attention-bound — the gap to Gemma is a floor, not a ceiling.
 - **Speculation is model-specific in both directions.** MTP n-max 3: +40% (82% acceptance). `ngram-simple`/`ngram-map-k`: **−13%** (14% acceptance). Draftless n-gram lookup, which looks attractive on paper for code, is a net loss on this model. The MTP tensors ship inside the GGUF (~7 MB at IQ2) but are wired in only when `--spec-type draft-mtp` is passed — otherwise llama.cpp logs all 30-odd `blk.40.*` tensors as "unused tensor … ignoring".
 - **It is a thinking model.** Output arrives as `reasoning_content` before `content`; with a small `max_tokens` the budget is consumed by reasoning and `content` returns empty. Budget accordingly.
-- **No vision projector** in the pruned repo.
+- **Vision projector:** the pruned repo ships no mmproj, but Unsloth's `mmproj-F16.gguf` (from the upstream Qwen4-35B-A3B repo, 858 MiB / ~1.1 GB GPU) **works with the pruned checkpoint** and was loaded by the serve script until 2026-12-21. It is now **disabled** to buy 64 K context (§9.10).
 
 ### 9.7 What this changes
 
@@ -446,15 +436,113 @@ After unload: wired 1.40 GiB, free 2.79 GB, swap 909 MB. The engine costs the wh
 
 Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.7 minutes.
 
-## 9A. Cross-reference: Qwen4-35B-A3B on a 16 GB M6 Mac mini (2026-12-20) — credit and M4 caveat
+### 9.10 64 K is the cap with vision disabled (2026-12-21)
 
-**Credit:** the Qwen 4 / 16 GB Mac mini work cross-referenced here is published by Barty-Bart at [local-ai-resources — `youtube/2026-12-20-qwen-4-16gb-mac-mini`](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini). It tests 31 engines on a stock **16 GB Apple M6 Mac mini** (256 GB SSD, macOS 27.0, no memory hacks) running **Qwen4-35B-A3B (4-bit, ~30 GiB on disk including the 20.5 B per-layer embedding lookup table)**. Two engines cleared its "Golden Four" (40+ tok/s, 40K fresh input, 72/72 ordered retrieval): **Splash 1.8.2** with Unsloth `UD-IQ4_XS` + DFlash2 at **53.88 tok/s (40K)** and **43.36 tok/s (100K)**, using the built-in `--ple-memory` / `--expert-memory`, `--kv-format nvfp4`, `--state-format bf16`, `--reasoning-effort none` flags; and **Sushi** with custom STQ 4 bpw + MTP at 50.06 tok/s. The linked folder also documents why each of the other 29 engines failed or timed out (VRAM walls, `qwen4_moe` loader rejections, SSD-streaming engines, timeouts).
+The §9.8–§9.9 configuration ran with the Unsloth vision projector always loaded and a 96–102 K context allocation, which thrashed the 16 GiB host. Two changes on 2026-12-21 give a stable operating point: drop the projector and cap the engine at 64 K.
 
-**This is not our machine, and on the base M4 this is the wrong side of the trade — because M4's prefill is low.** The M6 recipe trades prefill latency and RAM headroom for a 4-bit 35B-class model: the 20.5 B embedding/PLE table and expert pool are streamed from an mmap/SSD-backed store, and DFlash2 recovers decode speed only after the prompt has been ingested. That trade pays on M6 because its prefill is fast — 40.8K fresh tokens ingest in ~32.5 s (Splash median first word) and 100K in ~80 s. On the base M4 the prefill ceiling is ~88 tok/s dense / 162–237 tok/s sparse MoE (§6.1, §9.1): the same 40K prompt costs ~3–4 minutes (and 100K ~7–10 minutes) before decoding starts, on top of 10+ GiB of weights/PLE that do not fit the 12–14 GiB wired cap and must stream. Paying that prefill/streaming penalty to win decode-and-quality is the wrong side of the trade on M4. **On base M4 the answer remains §9's resident pruned `Qwen4-33B-A3B` IQ2_XXS + Q2_0 engram** (224–237 tok/s prefill, ~100K context at 14 GiB wired); use the linked M6 work when you have M6-class prefill. It is also another data point for the §5 GGUF-vs-MLX rule: on the M6, MLX-side engines either refused to fit, rejected `qwen4_moe`, or ran at 4.7–9.4 tok/s, while the GGUF-based Splash path was fastest.
+- **Projector cost:** `~/.llama/models/qwen4-33b-pruned/mmproj-F16.gguf` — **Unsloth's `mmproj-F16` from the upstream Qwen4-35B-A3B repo; it works with the pruned checkpoint** (the prune only removed routed experts) — is **858 MiB on disk** (899 MB decimal) and **~1.1 GB of GPU memory** once loaded (script estimate; the wired budget is Metal, so this comes straight out of KV/context headroom).
+- **KV budget:** at ~33 KiB/token (§9.8), 32,768 ctx costs ~1.06 GiB and 65,536 ctx costs ~2.06 GiB. Removing the projector frees ~1.1 GB, which buys roughly **~32 K extra tokens of KV headroom** — enough to move from 32 K to **64 K** in the same 14,336 MiB wired budget.
+- **96 K/102 K is still not viable without the projector:** the 96 K attempt with mmproj allocated 16.3 GB and 3.8 GB swap and decoded at ~5 tok/s. Without mmproj it would still be ~15.2 GB, over the 14 GiB wired cap — so removing vision does not make 96 K safe. **64 K (65,536) is the cap.**
+- **Verified boot (2026-12-21):** `~/.llama/serve-qwen4-33b.sh` with `CTX=65536` and mmproj omitted → pid 2848, `/props` `n_ctx = 65536`, `/health` ok, model loaded in ~16 s, process cmdline has no `--mmproj`, log has no "loaded multimodal model" line for the run, RSS 3.2 GB (Metal wired not in RSS). Host at idle after load: memory_pressure free 5%, swap 1.15 GB used. **Throughput at 64 K was not benchmarked** — only the boot/fit is verified.
+- **Configuration now in force:**
+  - `~/.llama/serve-qwen4-33b.sh`: `CTX="${CTX:-65536}"`; mmproj not passed by default; `MMPROJ=1` re-enables `--mmproj` + `--image-min-tokens 1024` (use `CTX=32768` with it). Image input is therefore unavailable in LearnHarness visualMaker/pdfReader and opencode while disabled.
+  - `~/.config/opencode/opencode.json`: `qwen4-33b-a3b` `limit.context` 96000 → **65536** (output stays 16384).
+  - `~/Library/Application Support/LearnHarness/data/settings.json`: model/override `context` 32768 → **65536**; `compaction.thresholdTokens` 32000 → **55705** (85% of 65536); `maxTokens` 8192.
+  - `~/.config/opencode/dcp.jsonc`: comment only (20%/60% resolve against the 64 K limit).
+- **Incident note (why client config must match the engine):** when the engine was reverted to 32,768 while `opencode.json` still declared 96,000, OpenCode compacted at ~33% "used" (32 K of the claimed 96 K) after llama.cpp rejected a 35,959-token request with `request (35959 tokens) exceeds the available context size (32768 tokens)`. Any future `CTX` change must update `opencode.json`, LearnHarness `context`/`thresholdTokens`, and the DCP comment together.
 
----
+## 10. Splash Qwen4-35B-A3B — full 23.4 GB MoE on 16 GB via SSD streaming (2026-12-21)
 
-## 10. Caveats
+The previous Qwen4 route (§9) used a **pruned 33B backbone + external Q2_0 engram** on llama.cpp b13171, capped at 64 K without vision. The replacement is the **unpruned Unsloth Qwen4-35B-A3B `UD-IQ2_XXS`** served by **Splash 1.9.1** (`incoai/splash`), which streams the per-layer token embedding (PLE) table and the routed MoE expert store from SSD while keeping the active subset and KV in memory. In client use the user reports it works considerably better than the 33B: same/higher usable context and much less overthinking. The GitHub setup guide that supplied the hero flags is credited below.
+
+### 10.1 Configuration in force
+
+| Component | Value |
+|---|---|
+| Engine | Splash **1.9.1** arm64-macos26 at `~/.local/opt/splash/splash-1.9.1-arm64-macos26` (native `engine/splash`, Python launcher `install/launcher.py serve`), OpenAI-compatible on **:8082**. Managed by `~/.llama/serve-splash-qwen4-35b.sh` / `local-engines` supervisor; never started by hand. |
+| Model | Unsloth **Qwen4-35B-A3B-UD-IQ2_XXS**, two split GGUFs in `~/.llama/models/qwen4-35b-iq2xxs/`: `...-00001-of-00002.gguf` **11,876,524,128 B** + `...-00002-of-00002.gguf` **11,520,258,240 B** = **23,396,782,368 B (23.40 GB decimal / 21.79 GiB)**. Shard 2 holds `per_layer_token_embd.weight` `[128, 160003584]`, type 20 `IQ4_NL` — the PLE n-gram table is **included**, unlike the pruned 33B setup that needed an external engram. |
+| Draft | `incoai/Qwen4-35B-A3B-DFlash2` from HF cache `.../models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe` (`model.safetensors` 790,326,328 B + `config.json`). |
+| Vision | Reuses `~/.llama/models/qwen4-33b-pruned/mmproj-F16.gguf` (899,283,200 B, ~858 MiB; Unsloth `mmproj-F16`). Vision profile only. |
+| Offload / memory log | "Weights loaded in 2.45 s" (mapped/streamed, not all resident). PLE: **10,986 MiB stays on SSD**, row cache **524,288 rows in 61 MiB**, 32 readers. Routed experts: **5,902 of 10,240 slots (57%) in 5,118 MiB**, store 5,398 MiB in 3 chunks; `--expert-memory 5400M` sets the whole store and gives none back. KV kept in memory; SSD cache off. Runtime precision from log: weights original, KV **nvfp4**, cached states int8, activations **bf16**. |
+| Memory requirement | Automatic expert memory (~8.4 GB store) fails Splash's preflight: `not enough free memory to start (1512 MiB reclaimable, 1638 MiB protected for macOS, system pressure warning)` (also failed mid-prefill with 968 MiB reclaimable). With `--expert-memory 5400M` it reaches `Ready` in ~10 s from process launch. Host after the benchmarks below: `memory_pressure` **19% free**, swap **599 MB / 2048 MB** used. |
+| Profiles (one at a time on :8082) | **standard** `splash/qwen4-35b-iq2xxs` / served `local/qwen4-35b-iq2xxs`: `--max-context 131072 --language-only` (text only). **vision** `splash/qwen4-35b-iq2xxs-vision` / served `local/qwen4-35b-iq2xxs-vision`: `--max-context 65536 --mmproj ~/.llama/models/qwen4-33b-pruned/mmproj-F16.gguf`. `/v1/models` reports `context_length` 131072/65536; standard shows `vision:false`, `input_modalities:["text"]`; vision test returned `red` for a 64×64 red PNG (prompt 101 tokens, completion 2) and advertised `input_modalities:["text","image","pdf"]`. |
+
+Launch parameters (standard profile; from the repo's guide, adapted to local files):
+
+```sh
+cd ~/.local/opt/splash/splash-1.9.1-arm64-macos26
+./python/bin/python3 install/launcher.py serve \
+  --model local/qwen4-35b-iq2xxs \
+  --model-dir "$HOME/.llama/models/qwen4-35b-iq2xxs" \
+  --draft-model "$HOME/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe" \
+  --language-only \
+  --served-model-name local/qwen4-35b-iq2xxs --announce-served-name \
+  --max-concurrent-requests 1 --reasoning-effort none \
+  --kv-format nvfp4 --state-format bf16 --ple-memory 64M --max-cache-disk 0 \
+  --expert-memory 5400M --max-context 131072 --port 8082
+```
+
+Vision profile swaps `--language-only` for `--mmproj "$HOME/.llama/models/qwen4-33b-pruned/mmproj-F16.gguf"`, uses `--max-context 65536` and `--served-model-name local/qwen4-35b-iq2xxs-vision`; both wrappers are `~/.llama/serve-splash-qwen4-35b.sh` (`SPLASH_PROFILE=vision` for the second) and share port 8082 so the supervisor stops one before starting the other.
+
+Client configuration:
+
+- **OpenCode 2.1.4** — `~/.config/opencode/opencode.json` default `model: "splash/qwen4-35b-iq2xxs"`; provider `splash` base URL `http://127.0.0.1:8082/v1`; model `qwen4-35b-iq2xxs` (modelID `local/qwen4-35b-iq2xxs`) context **131072**, output **16384**, text only; model `qwen4-35b-iq2xxs-vision` (modelID `local/qwen4-35b-iq2xxs-vision`) context **65536**, output **16384**, input text+image; both advertise tools/reasoning. `llamacpp/qwen4-33b-a3b` remains on :8081 at context 65536/output 16384. Global `compaction: {auto:true, keep:{tokens:8000}}` and `experimental.background_compaction: true`; DCP `compress.minContextLimit: "20%"`, `maxContextLimit: "60%"` resolve against the selected model's `limit.context`. `~/.config/opencode/plugins/local-engines/index.ts` supervises the three engines (one resident at a time) and distinguishes the two shared-port Splash profiles by `/v1/models` served ID plus process `--max-context=131072` / `=65536` / llamacpp `--alias`.
+- **LearnHarness** — `~/Library/Application Support/LearnHarness/data/settings.json`: custom provider base URL `http://127.0.0.1:8082/v1`, keyless; models `local/qwen4-35b-iq2xxs` (context 131072) and `local/qwen4-35b-iq2xxs-vision` (context 65536); overrides for both: `maxTokens: 8192`, `context` as above, `reasoning: true`. `models.strong` and `models.cheap` both use `local/qwen4-35b-iq2xxs` with `thinkingLevel: low`; `models.vision` uses `local/qwen4-35b-iq2xxs-vision`. `compaction.thresholdTokens: 111411` (85% of 131072). The engine is launched with `--reasoning-effort none`; Splash logs "thinking off" regardless of the client's low/true label.
+
+### 10.2 Controlled benchmark — 128 K standard profile
+
+Method: streamed `POST /v1/chat/completions` on the resident standard profile, `temperature 0`, `max_tokens 128`. Prompt = unique nonce + repeated `" the"` filler + "write about 100 words of plain prose about the ocean". TTFT is request start to first non-empty content; decode = output tokens / (wall − TTFT). Splash's own server log agreed with TTFT (23.4 s, 0.3 s, 143.9 s).
+
+| prompt tokens | cached tokens | TTFT | prefill tok/s | output tokens | total wall | steady decode tok/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8,250 | 0 | 23.46 s | **351.7** | 118 | 28.42 s | **23.8** |
+| 8,250 (same prompt repeated) | 8,224 | 0.30 s | effective cached | 105 | 4.25 s | **26.6** |
+| 49,557 | 0 | 143.99 s | **344.2** | 124 | 148.71 s | **26.3** |
+
+- **Prefill is the good number and it barely decays:** 351.7 tok/s at 8.25 K vs 344.2 at 49.6 K (**−2% for 6× the prompt**). A cold 49.6 K prompt is 95% of the 148.7 s wall time — first-token latency, not decode, is the cost of long prompts.
+- **Older 96 K-profile validation (same model/flags):** 49,531 cold tokens TTFT 149.0 s (**332 tok/s**); 89,687 tokens with 49,504 cached TTFT 128.8 s (**~312 tok/s** over the remaining ~40 K); 49,537-token repeat with 49,504 cached TTFT 0.7 s. So 89.7 K prompt tokens have been exercised end-to-end; **full 128 K prompt was not tested**.
+- **Decode depends strongly on output predictability:** steady free prose is **~26 tok/s**; short/repetitive outputs run higher (Splash log: 50.6 tok/s on 10 tokens, 77.5 tok/s on 21; earlier 51–80-token repetitive outputs 73.6–75.9 tok/s). Live LearnHarness warm turns report 31–38 tok/s server-side decode on mixed prose+tools. Do not quote 70+ as a normal decode rate for prose.
+
+### 10.3 LearnHarness chat telemetry — 33B vs 35B
+
+Source: `~/Library/Application Support/LearnHarness/data/chats/*.json` (Dec 15–21, 2026), local-custom assistant turns only. 33B = `qwen4-33b-a3b` in chats "hello" and "Basics of trade…" (Dec 15/20); 35B = `local/qwen4-35b-iq2xxs` in that chat's last turn and chat "teach me these topics…" (Dec 21). Success = `stopReason` `stop`/`toolUse`; "warm" = prefix-cache reuse >50% of prompt. This is a small, non-controlled sample (2 chats per model, different topics), so read it as a direction plus concrete failure evidence, not a benchmark mean.
+
+| metric | Qwen4-33B-A3B (llama.cpp) | Qwen4-35B-A3B (Splash) |
+|---|---:|---:|
+| local assistant calls | 23 | 9 |
+| successful (`stop`/`toolUse`) | 11 | 7 |
+| failures / aborted | 11 errors + 1 aborted | 2 errors, 0 aborted |
+| error breakdown | **8 output-limit errors** (`The model hit an output limit…`), 2 HTTP 400 `reasoning_effort "medium" is not supported…`, 1 ECONNREFUSED :8081 | 2 ECONNREFUSED :8082 (0.0 s, before the engine was launched); **0 model/context errors** |
+| warm prefix-cache turns | 7 | 5 |
+| warm wall output rate, median | 17.1 tok/s | **28.5 tok/s (+67%)** |
+| warm aggregate output rate | 16.4 tok/s | **28.5 tok/s (+74%)** |
+| output tokens per successful turn, mean (median) | 1,373 (548) | **259 (307)** |
+| output tokens range | 73 – **10,109** | 131 – 356 |
+| thinking text across successful turns | **51,698 chars**; max **42,481** in one turn | **0** |
+
+The 33B "overthinking" is literal in these records: one turn (Dec 20) emitted **10,109 output tokens** (42,481 chars of thinking) over **640.2 s**, driving the prompt to ~30 K; the next attempts then produced **eight consecutive 1-token/8192-token output-limit errors** while the claimed context was 96 K, spending **1,137.6 s** in those eight failed calls before the client/config was fixed (§9.10). The 35B has no thinking blocks at all in these chats and no context-limit errors.
+
+35B "teach me…" session, per turn (LearnHarness wall time includes prefill; TTFT/decode from Splash log; wall output rate = output/wall):
+
+| prompt tokens | cached | output | LearnHarness wall | Splash TTFT | server decode tok/s | wall output tok/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 9,037 | 0 | 131 | 33.1 s | 28.8 s | 30.9 | 4.0 |
+| 9,224 | 9,024 | 152 | 5.0 s | 1.0 s | 37.8 | 30.1 |
+| 9,438 | 9,216 | 181 | 6.5 s | 1.1 s | 33.4 | 27.9 |
+| 9,691 | 9,408 | 307 | 10.1 s | 1.3 s | 34.9 | 30.4 |
+| 10,068 | 9,664 | 356 | 12.5 s | 1.8 s | 33.3 | 28.5 |
+| 10,494 | 10,048 | 344 | 12.9 s | 1.9 s | 31.1 | 26.7 |
+
+Cold-start pattern: the first prompt (9,037 tokens) costs 28.8 s TTFT / 33.1 s wall; every later turn reuses 9.0–10.0 K cached tokens, brings TTFT down to **1.0–1.9 s**, and finishes in 5–13 s. The other 35B cold turn (19,725-token prompt in the trade chat) took 74.8 s wall, TTFT **63.7 s** (310 tok/s prefill), 343 output tokens, 31.2 tok/s decode. That matches §9.9's lesson: **prompt prefill, not generation, dominates cold turns**; Splash's ~2× prefill over the 33B is what makes agentic use feel fast, though this session's small warm sample is not a full distribution.
+
+### 10.4 Notes and limits of §10
+
+- Config-wise this engine is **Splash**, not llama.cpp; the report's earlier llama.cpp b11425/b13171 comparisons are not engine-identical.
+- The guide used is for a **16 GB M6 Mac mini**; this is a **16 GB M4** and the same flags are used with the smaller 5400M expert budget. The 128 K profile is configured but only up to **49,557 prompt tokens** was benchmarked on it; 89,687 tokens was validated on the earlier 96 K profile. Full 128 K and long-running stability (> one session) are unverified.
+- Vision is boot-verified only at 64 K with a tiny red-image probe; no image-quality or long-context-vision benchmark.
+- Splash's memory reserve check is sensitive to host reclaimable memory: with the automatic expert store it failed both at bootstrap and mid-`maximum_prefill`; after boot the host is left with ~19% memory-pressure headroom and ~0.6 GB swap in use after the benchmarks. Unload it before other large apps; the supervisor owns switching.
+
+## 11. Caveats
 
 - Single machine, batch-1, greedy decoding; all figures are medians of 2 runs unless the log provides a distribution.
 - `peak_memory` (MLX allocator) and ioreg GPU MiB are different metrics; cross-runtime memory comparisons are approximate.
@@ -467,6 +555,7 @@ Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.
 - §9.8's memory figures come from `vm_stat` sampling after each request, not a continuous poller; transient peaks during prefill are not captured.
 - §9 used llama.cpp b13171 (`~/.llama/engines/llama-server-b13171/`), not the b11425 used for §1–§8A; b11425 has no `--ple`/`--shard` and cannot load this model at all, so the two halves of this report are not engine-identical.
 - §9.9 is a single real session (4 user turns, 5 assistant messages, one user, one workload mix). The prefill/decode rates are server-side `print_timing` values and therefore exact for those requests, but the mix is not a distribution and should not be read as an average agentic workload.
+- §9.10 (2026-12-21) is a boot/fit verification only: 64 K text-only loads cleanly, but no prefill/decode benchmark was run at 64 K, and the "96 K would still be ~15.2 GB without mmproj" figure is arithmetic from the 16.3 GB measured with mmproj minus 1.1 GB, not a re-run.
 - The §9.9 memory sample (14.64 GiB wired, 55 MB free, 4.9 GB swap) was taken with the engine resident after a 14.7 K-token prefill, not during a continuous poll; the post-unload figures (1.40 GiB wired, 909 MB swap) are the same machine minutes later.
 
 ## Appendix — artifacts
@@ -475,11 +564,15 @@ Client-side session totals: 27,006 input tokens, 16,347 output tokens across 21.
 - MLX model copy (8.2 GB): `…/sweep/gemma4-12b-qat-mlx/` — note this is in a temp directory macOS may purge; move it to keep it. `model-mtp.safetensors` name restored after benchmarking (mlx-lm refuses to start with it present under that name).
 - Engines: `~/.llama/serve-gemma12b.sh` (:8008), `~/.llama/serve-qwen27b.sh` (:8090); logs in `~/.llama/logs/`.
 - §9 artifacts: model + engram + loader in `~/.llama/models/qwen4-33b-pruned/` (`Qwen4-33B-A3B-Pruned-IQ2_XXS.gguf`, `engram/Qwen4-35B-A3B-engram-Q2_0.gguf_file`, `serve.sh`, `BENCH.md`, `STATE.md`, `serve-mtp3-final.log`); engine `~/.llama/engines/llama-server-b13171/` (b13171, side-by-side with the b11425 engine); server on :8081.
-- §9A credit / external reference: [Barty-Bart/local-ai-resources — youtube/2026-12-20-qwen-4-16gb-mac-mini](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini) (M6 Mac mini 16 GB, Qwen4-35B-A3B, Splash/Sushi results, all 31 engines).
+- §10 artifacts: Splash `~/.local/opt/splash/splash-1.9.1-arm64-macos26/`; `~/.llama/serve-splash-qwen4-35b.sh` + `~/.llama/serve-splash-qwen4-35b-vision.sh`; model dir `~/.llama/models/qwen4-35b-iq2xxs/` (symlinks to the two `Qwen4-35B-A3B-UD-IQ2_XXS-0000{1,2}-of-00002.gguf` files in `~/Downloads/`); logs `~/.llama/logs/splash-qwen4-35b.log` and `splash-qwen4-35b-vision.log`; fresh benchmark script `/tmp/bench_splash.py` (recreated 2026-12-21; output in this report §10.2); LearnHarness chat JSONs under `~/Library/Application Support/LearnHarness/data/chats/`; engine manager `~/.config/opencode/plugins/local-engines/index.ts`; config backups `~/.llama/*.bak-20261221-*` and LearnHarness `settings.json.bak-20261221-185347`.
 
-## Sources
+## Sources (§10 — Splash setup and guide)
 
-- §9A credit — M6 Mac mini 16 GB Qwen4-35B-A3B benchmark suite (31 engines, Splash/Sushi): https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini
+- **Barty-Bart, local-ai-resources — "Qwen 4 16GB Mac mini" guide (2026-12-20)**: https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini — source of the Splash profile flags (`--language-only --max-concurrent-requests 1 --reasoning-effort none --kv-format nvfp4 --state-format bf16 --ple-memory 64M --max-cache-disk 0`), the expert-memory tuning profile, and the Unsloth Qwen4-35B-A3B + DFlash2 recipe adapted here. The guide's measured profiles (on a 16 GB M6 Mac mini with the 29.84 GB `UD-IQ4_XS` model) are not our numbers; our bench uses `UD-IQ2_XXS` at 5400M expert memory on a 16 GB M4.
+- Incoai Splash project/releases (engine 1.9.1 used here): https://github.com/incoai/splash
+
+## Sources (oMLX SSD-tier claims, §7)
+
 - oMLX project README (two-tier hot RAM / cold SSD KV, safetensors blocks, restore after restart): https://github.com/jundot/omlx
 - "Hot RAM, Cold SSD: How oMLX's Tiered KV Cache Makes an 8 GB Mac Act Bigger" — https://www.hellodk.io/omlx-tiered-ssd-cache
 - "oMLX on Apple Silicon in 2026" (FAQ: weights must fit in unified memory in full): https://runaihome.com/blog/omlx-apple-silicon-llm-inference-review-2026
