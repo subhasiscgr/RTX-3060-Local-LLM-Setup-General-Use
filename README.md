@@ -15,6 +15,12 @@ equivalent system from scratch on different hardware** — not to be copied verb
 > machine-specific**. Re-derive those values on the target host. Never treat reference
 > performance numbers as requirements.
 
+This directory is the **local working copy** of
+[`subhasiscgr/RTX-3060-Local-LLM-Setup-General-Use`](https://github.com/subhasiscgr/RTX-3060-Local-LLM-Setup-General-Use)
+and is a git checkout of it: commit per iteration, push only final versions, and recover any older
+revision from history (`git log --follow -- <file>`) instead of a `.bak` copy — see
+[`GITNOTE.md`](GITNOTE.md).
+
 ---
 
 ## Authority and precedence
@@ -137,9 +143,13 @@ size); the keep/remove decision; measurements for Qwen3.6-35B-A3B, Inkling-2-Min
 on the hand-rolled llama.cpp build, llamAmpere, and the measured Apple Silicon (M4,
 16 GB) result for the same 27B artifact, plus the sparse-MoE prefill fix measured on that
 Mac in 2026-12-13 (Qwen4-33B-A3B, ~3 B active: 2.6× Gemma's prefill; details in
-`mac_bench.md` §9); rules of thumb.
+`mac_bench.md` §9); the two-sided context-window trap measured on that same Mac — at 96K context
+prefill takes 89.6 s of a 98 s turn (91%), at `CTX=32768` auto-compaction takes 878 s of a
+57.9-min session (25.3%, six passes, four re-summarising identical state), from the
+`~/Downloads/qwen-27b-uninstall.md` session export; rules of thumb.
 
-**Use it when:** choosing a context size or quant, or asking why a model was removed.
+**Use it when:** choosing a context size or quant, asking why a model was removed, or asking
+whether a smaller context would cure cold prefill (it does not — §5 moves the wall to compaction).
 
 ### 7. `qwen27b.md` — 27B test artifact, quality notes
 
@@ -239,12 +249,16 @@ opencode-mem phantom-workload incident, non-flat long-context prefill); and the
 (~46% of FP32 peak, MLX ties it exactly), and the lever that works is fewer FLOPs per
 token: a pruned sparse MoE, `Qwen4-33B-A3B` (~3 B of 33 B params active, IQ2_XXS) with an
 index-spilled Q2_0 engram, prefills at 224–237 tok/s (2.6× Gemma) and decodes at
-31.9 tok/s with its own MTP head (2×); §9A cross-reference crediting
-[`Barty-Bart/local-ai-resources`](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini)
-for the M6 Mac mini 16 GB Qwen4-35B-A3B work, with the note that the streaming 4-bit 35B
-trade is wrong on base M4 because of its low prefill; plus the explicit GGUF-vs-MLX
-rationale (MLX is faster in general, but GGUF wins when VRAM and prefill are the
-bottlenecks).
+31.9 tok/s with its own MTP head (2×). §9.10 fixes the llama.cpp stable point — vision
+projector off frees 858 MiB disk / ~1.1 GB GPU, so the cap moves to **64 K** (96 K needs
+~15.2 GB, above the 14 GiB wired cap) — and §10 documents the **replacement engine**:
+Splash 1.9.1 (`incoai/splash`) streaming the full unpruned Unsloth
+`Qwen4-35B-A3B-UD-IQ2_XXS` (23.4 GB, PLE n-gram table + routed experts from SSD) with an
+`incoai/Qwen4-35B-A3B-DFlash2` draft on the same 16 GB M4 at `--expert-memory 5400M`,
+128 K text-only / 64 K vision: **344–352 tok/s prefill**, prefix-reuse TTFT **0.30 s**,
+~**26 tok/s** free-prose decode. Splash is **macOS 26.4-or-newer / Apple-silicon only**
+(M3+ for the app; archive `splash-<version>-arm64-macos26`), so it is unavailable on
+older macOS — check `sw_vers` before proposing it.
 
 **Critical updates from 2026-12-15 (§9.8–9.9):**
 - The sparse MoE **sustains ~100 K context** (96,926 tokens verified at 162 tok/s prefill / 19.5 tok/s decode) when `iogpu.wired_limit_mb = 14,336` (14 GiB). Context is ~100 K, not 8 K.
@@ -252,12 +266,35 @@ bottlenecks).
 - **Real agent session at 96 K (§9.9):** OpenCode "Greeting" session with 14,749-token system prompt prefilled at 164.6 tok/s — **89.6 s before first token** — then decoded at 14–18 tok/s. MTP measured **−7% on prose** (21.15 vs 22.80 tok/s), so it pays only on repetitive code (82% acceptance).
 - **Cost:** wired 14.64 GiB of 14 GiB cap, free RAM ~55 MB, swap 4.9 GB active. This configuration **evicts every other app** — it cannot coexist with a browser.
 
-**Update 2026-12-20 (§9A, §5):**
-- Credited the M6 Mac mini 16 GB Qwen4-35B-A3B benchmark suite at `Barty-Bart/local-ai-resources` (`youtube/2026-12-20-qwen-4-16gb-mac-mini`); noted the 4-bit 35B streaming trade is **wrong on base M4** due to low prefill (~88 dense / 162–237 MoE tok/s vs M6's ~32.5 s for 40K tokens).
-- Clarified **GGUF over MLX**: MLX is generally faster, but when unified memory and prefill are the bottlenecks GGUF wins (smaller checkpoint, long context fits, prefill ties, MTP/vision retained).
+**Update 2026-12-21 (§9.10, §10) — two assumptions of the 2026-12-20 revision are disproved:**
+- **The pruned 33B is not the best Qwen4 option on the base M4.** The full unpruned Unsloth
+  `Qwen4-35B-A3B-UD-IQ2_XXS` (23.4 GB) runs on 16 GB under Splash by streaming the PLE table
+  (**10,986 MiB stays on SSD**, 524,288-row cache in 61 MiB) and keeping **5,902 of 10,240 expert
+  slots (57%)** resident with `--expert-memory 5400M`; Splash's automatic ~8.4 GB expert store fails
+  this host's preflight (`1512 MiB reclaimable, 1638 MiB protected for macOS`).
+- **An engine change does help.** Real LearnHarness chats (§10.3): 35B/Splash warm wall median
+  **28.5 tok/s** vs 33B/llama.cpp **17.1** (+67%), mean output **259 tokens** vs **1,373**, thinking
+  text **0 chars** vs **51,698**, and **0** model/context errors — the 33B chat burned **1,137.6 s**
+  in eight consecutive output-limit failures after one turn emitted 10,109 tokens (42,481 chars of
+  thinking). The rambling, not the window size, is what ate the context.
+- **llama.cpp 33B stable point is 64 K without vision (§9.10)**, and the client's declared
+  `limit.context` must match the engine: an engine at 32,768 with `opencode.json` claiming 96,000
+  made OpenCode compact at ~33% "used" and llama.cpp reject a 35,959-token request.
+- **Splash does not run on macOS versions that are too old:** macOS **26.4+** on Apple silicon
+  (Apple M3+ for the desktop app), per the upstream README and `docs/package.md`; the artifact is
+  `splash-1.9.1-arm64-macos26` and there is no build for macOS 15.x or 26.0–26.3. Below that floor,
+  §9's llama.cpp route is all that exists.
+- The 2026-12-20 **§9A** M6 Mac mini cross-reference (credit:
+  [`Barty-Bart/local-ai-resources`](https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini),
+  measured on a 16 GB M6 with the 29.84 GB `UD-IQ4_XS` — not our numbers) and the **"why GGUF over
+  MLX on this machine"** subsection were dropped by the 2026-12-21 revision. The guide is still
+  credited in §10 as the source of the Splash flags and the Unsloth + DFlash2 recipe. Both removed
+  passages are recoverable from history (`git log --follow -- mac_bench.md`, `git show <sha>:mac_bench.md`).
 
-**Use it when:** choosing a model/quant/runtime for a 16 GB Mac, setting
-`iogpu.wired_limit_mb` and context expectations there, judging why budget Apple
+**Use it when:** choosing a model/quant/runtime for a 16 GB Mac — including the
+llama.cpp-vs-Splash decision, which has a hard OS gate (Splash needs macOS 26.4+ on Apple
+silicon, M3+ for the app) — setting `iogpu.wired_limit_mb` and context expectations there,
+keeping the client's declared context in sync with the engine's, judging why budget Apple
 Silicon needs kernel-friendly uniform quants where a budget PC does not, or deciding
 whether a sparse MoE is worth its context/vision/memory costs for prefill-heavy work.
 A short Qwen-27B brief is in [`qwen27b.md`](qwen27b.md); the authoritative

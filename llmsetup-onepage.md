@@ -101,7 +101,16 @@ wired GPU cap (12,288 MiB there), no separate-VRAM slack, and Metal dequantizati
 mixed IQ/K quants with no integer tensor-core path. The same Qwen 27B IQ3_XXS that decodes
 at ~32 tok/s on the RTX 3060 PC runs at 4.5 tok/s (2.2 with MTP) capped at 32K context on
 the M4, while a uniform Q4_0 Gemma 12B is the viable production choice there — expect
-~9 tok/s at real ~15K agentic positions even so. Two transferable cautions: choose quants
+~9 tok/s at real ~15K agentic positions even so. The 2026-12-21 state of that host is a
+sparse MoE, and the engine matters as much as the quant: llama.cpp with a pruned
+`Qwen4-33B-A3B` caps at **64 K with the vision projector off** (§9.10), while **Splash
+1.9.1** streams the full 23.4 GB Unsloth `Qwen4-35B-A3B-UD-IQ2_XXS` from SSD at
+**344–352 tok/s prefill** with 128 K context (§10). Splash has an OS floor — **macOS 26.4
+or newer on Apple silicon** (M3+ for the app), no build for macOS 15.x or 26.0–26.3 — so on
+an older Mac llama.cpp is the only option. Cold prefill, not decode, is the cost of a long
+prompt on both engines, and shrinking the context moves the wall to auto-compaction
+(25.3% of wall clock at `CTX=32768`); keep the client's declared context equal to the
+engine's. Two transferable cautions: choose quants
 for a uniform, kernel-friendly format on the target GPU, not file size alone; and never
 point memory auto-capture at the resident local engine on a small unified-memory host
 (it can be handed repeated ~16K-token prompts and starve real sessions — see

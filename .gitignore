@@ -6,4 +6,5 @@
 *.rej
 nohup.out
 *.log
+*.bak.*
 .DS_Store

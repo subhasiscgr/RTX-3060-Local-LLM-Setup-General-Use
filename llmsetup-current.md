@@ -1435,10 +1435,25 @@ Contract and caveats:
   watch Activity Monitor memory pressure, and lower the value if pressure stays red. On a 16 GB
   machine raising this does not make a dense 27B a sane workload — pick a smaller quant/model
   first (see `qwen27b.md`, Mac Mini section).
+- **What the ceiling actually buys on a 16 GB M4 (measured, `mac_bench.md` §9, §9.10).**
+  12,288 MB is enough for a dense `Q4_0` Gemma 12B with context. The sparse-MoE
+  `Qwen4-33B-A3B` pruned checkpoint needs **14,336 MB**, and its stable ceiling there is
+  **64 K context** after dropping the ~1.1 GB vision projector (`mmproj-F16`) — §9.10's operating
+  point. At 96 K with the projector loaded it allocated 16.3 GB and swapped 3.8 GB at ~5 tok/s:
+  unusable. At 14,336 MB the engine evicts the GUI session (`vm_stat` free ~55 MB, ~4.9 GB swap
+  during a 14.7 K-token prefill), so run it as a **foreground / headless workload**, not as a
+  background service. Raising the ceiling cannot buy the 96 K window: KV is ~33 KiB/token, so the
+  extra ~1.1 GB freed by disabling vision buys ~32 K of KV, not 64 K.
+- **The streaming case inverts the knob's purpose.** Splash (`incoai/splash`, macOS 26.4+ on Apple
+  silicon) serves the 23.4 GB `Qwen4-35B-A3B-UD-IQ2_XXS` from SSD at 344–352 tok/s prefill with
+  **no `sysctl` change at all** (`mac_bench.md` §10), because its cost is SSD streaming and prefill
+  FLOPs, not wired weight residency. On a host below that OS floor there is no Splash build, so
+  the wired-limit route above is the only way to run the 33B.
 
 Sources: SudoAll, *Your Mac Does Not Have Hidden VRAM, But This Tweak Helps Local LLMs*
 (https://sudoall.com/apple-silicon-hidden-vram-local-llms); M. Baykar, *Increase VRAM on Apple
-Silicon for Local LLMs* (https://medium.com/@se.mehmet.baykar/increase-vram-on-apple-silicon-for-local-llms-1b35c453b165).
+Silicon for Local LLMs* (https://medium.com/@se.mehmet.baykar/increase-vram-on-apple-silicon-for-local-llms-1b35c453b165);
+measured M4 figures and the Splash/`sysctl` comparison: `mac_bench.md` §9, §9.10, §10.
 
 #### 4.15.3 OpenCode-side elevation prompt — TO BE TESTED IN MAC ENVIRONMENT BEFORE BEING SETTLED UPON
 
@@ -2100,6 +2115,17 @@ GPU generation, artifact format, quant support, context behaviour and licence be
   reports). MLX-native formats are reported faster than GGUF/llama.cpp on Apple silicon, but
   they do **not** support Unsloth-Dynamic style dynamic/mixed quantizations (the `UD-Q4_K_XL`
   / `UD-IQ4_XS` families). A model must be available in a native MLX pack before this helps.
+- **Splash** (`incoai/splash`) — Apple-silicon-only engine (DFlash2 speculative decoding, prefix
+  reuse, its own memory management) that keeps **GGUF + Unsloth UD quants**, which the MLX path
+  cannot. Measured on the 16 GB M4 (`mac_bench.md` §10): it serves the **full** 23.4 GB
+  `Qwen4-35B-A3B-UD-IQ2_XXS` by streaming the PLE n-gram table (10,986 MiB stays on SSD) and the
+  routed expert store from SSD with `--expert-memory 5400M` — 344–352 tok/s prefill, ~26 tok/s
+  free-prose decode, 128 K text-only / 64 K vision, warm wall turns **28.5 tok/s** vs **17.1** for
+  llama.cpp on the pruned 33B, and much shorter outputs (mean 259 vs 1,373 tokens). **Hard OS
+  floor: macOS 26.4 or newer on Apple silicon** (Apple M3+ for the desktop app); the published
+  runtime archive is `splash-<version>-arm64-macos26` and there is **no build for macOS 15.x or
+  26.0–26.3**, so on an older Mac llama.cpp is the only route. Check `sw_vers -productVersion`
+  before recommending it. It needs no `iogpu.wired_limit_mb` bump (§4.15.2).
 
 
 ## Appendix: Earliest findings

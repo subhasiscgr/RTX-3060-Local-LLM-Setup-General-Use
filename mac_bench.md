@@ -460,6 +460,7 @@ The previous Qwen4 route (§9) used a **pruned 33B backbone + external Q2_0 engr
 | Component | Value |
 |---|---|
 | Engine | Splash **1.9.1** arm64-macos26 at `~/.local/opt/splash/splash-1.9.1-arm64-macos26` (native `engine/splash`, Python launcher `install/launcher.py serve`), OpenAI-compatible on **:8082**. Managed by `~/.llama/serve-splash-qwen4-35b.sh` / `local-engines` supervisor; never started by hand. |
+| **macOS floor** | Splash is a **macOS 26.4-or-newer, Apple-silicon-only** engine. Upstream README: the desktop app is "for an Apple M3 or newer on macOS 26.4 or later"; `docs/package.md`: "The installer requires an Apple Silicon Mac on macOS 26.4 or newer", and the published runtime archive is `splash-<version>-arm64-macos26.tar.gz`. Our install dir `splash-1.9.1-arm64-macos26` is exactly that macOS-26 build — there is **no artifact for older macOS**, so a Mac on macOS 15.x (Sequoia) or 26.0–26.3 cannot run Splash at all: the installer refuses, and there is nothing older to fall back to. Check `sw_vers -productVersion` (and the chip generation, `system_profiler SPHardwareDataType`) before recommending Splash on an unknown Mac; on a host below the floor the §9 llama.cpp route is the only option. |
 | Model | Unsloth **Qwen4-35B-A3B-UD-IQ2_XXS**, two split GGUFs in `~/.llama/models/qwen4-35b-iq2xxs/`: `...-00001-of-00002.gguf` **11,876,524,128 B** + `...-00002-of-00002.gguf` **11,520,258,240 B** = **23,396,782,368 B (23.40 GB decimal / 21.79 GiB)**. Shard 2 holds `per_layer_token_embd.weight` `[128, 160003584]`, type 20 `IQ4_NL` — the PLE n-gram table is **included**, unlike the pruned 33B setup that needed an external engram. |
 | Draft | `incoai/Qwen4-35B-A3B-DFlash2` from HF cache `.../models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe` (`model.safetensors` 790,326,328 B + `config.json`). |
 | Vision | Reuses `~/.llama/models/qwen4-33b-pruned/mmproj-F16.gguf` (899,283,200 B, ~858 MiB; Unsloth `mmproj-F16`). Vision profile only. |
@@ -537,6 +538,7 @@ Cold-start pattern: the first prompt (9,037 tokens) costs 28.8 s TTFT / 33.1 s w
 
 ### 10.4 Notes and limits of §10
 
+- **macOS floor:** Splash does not run on macOS versions that are too old — the engine requires **macOS 26.4 or newer** on Apple silicon (Apple M3 or newer for the desktop app), and the archive we installed (`splash-1.9.1-arm64-macos26`) is built for that target. There is no macOS-15 / macOS-26.0–26.3 build to install, so on an older Mac this whole section is unreachable and §9's llama.cpp route is what remains. The M4 host this report was written on is above the floor; the report does not test the boundary itself.
 - Config-wise this engine is **Splash**, not llama.cpp; the report's earlier llama.cpp b11425/b13171 comparisons are not engine-identical.
 - The guide used is for a **16 GB M6 Mac mini**; this is a **16 GB M4** and the same flags are used with the smaller 5400M expert budget. The 128 K profile is configured but only up to **49,557 prompt tokens** was benchmarked on it; 89,687 tokens was validated on the earlier 96 K profile. Full 128 K and long-running stability (> one session) are unverified.
 - Vision is boot-verified only at 64 K with a tiny red-image probe; no image-quality or long-context-vision benchmark.
@@ -569,7 +571,7 @@ Cold-start pattern: the first prompt (9,037 tokens) costs 28.8 s TTFT / 33.1 s w
 ## Sources (§10 — Splash setup and guide)
 
 - **Barty-Bart, local-ai-resources — "Qwen 4 16GB Mac mini" guide (2026-12-20)**: https://github.com/Barty-Bart/local-ai-resources/tree/main/youtube/2026-12-20-qwen-4-16gb-mac-mini — source of the Splash profile flags (`--language-only --max-concurrent-requests 1 --reasoning-effort none --kv-format nvfp4 --state-format bf16 --ple-memory 64M --max-cache-disk 0`), the expert-memory tuning profile, and the Unsloth Qwen4-35B-A3B + DFlash2 recipe adapted here. The guide's measured profiles (on a 16 GB M6 Mac mini with the 29.84 GB `UD-IQ4_XS` model) are not our numbers; our bench uses `UD-IQ2_XXS` at 5400M expert memory on a 16 GB M4.
-- Incoai Splash project/releases (engine 1.9.1 used here): https://github.com/incoai/splash
+- Incoai Splash project/releases (engine 1.9.1 used here): https://github.com/incoai/splash — the **macOS floor** cited in §10.1/§10.4 comes from that repo's `README.md` ("for an Apple M3 or newer on macOS 26.4 or later") and `docs/package.md` ("The installer requires an Apple Silicon Mac on macOS 26.4 or newer"; runtime archive named `splash-<version>-arm64-macos26.tar.gz`), fetched 2026-12-23.
 
 ## Sources (oMLX SSD-tier claims, §7)
 
