@@ -107,9 +107,12 @@ history. Companion to the manifest; for prompt content this file wins.
 
 **Contents:** how the effective system prompt is composed (built-in base prompt → `AGENTS.md`
 → agent body → skill body → plugin-injected context); registry status (registered vs
-advertised skills); global instructions (`AGENTS.md`: memory, tools, evidence, loops, blocked
-pages, research ledger, delegation, long-running work, communication/safety); agent bodies
-(`corpus-reader`, `general-purpose`, `linux-sysadmin`, `precise-explainer`,
+advertised skills); global instructions (`AGENTS.md`: memory, tools, file-size discipline,
+search mandate, evidence, loops, blocked pages, research ledger, delegation, long-running work,
+privilege escalation via `pkexec`, context management, communication/safety, OpenUI output —
+the git-checkpoint, license-check and automated-UI-test rules moved to `coding-sysadmin` on
+2026-12-24); agent bodies (`corpus-reader`, `general-purpose`, `coding-sysadmin`,
+`precise-explainer`,
 `rigorous-socratic-tutor`, `thoughtful-discussion-partner`, `tutor`); skill bodies
 (`library-corpus`, `library-corpus-ocr`); built-in `opencode` / `report` skill notes.
 

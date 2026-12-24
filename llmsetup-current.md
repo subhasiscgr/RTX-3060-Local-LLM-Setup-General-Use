@@ -930,7 +930,13 @@ pipeline. Do not re-add it to the client config until that work is complete.
 ### 4.13 Agents and skills
 
 - **Global instructions** (`AGENTS.md`): durable rules only — memory usage, tool
-  preferences, safety. Do not put model-size caveats here.
+  preferences, file-size discipline before reading, the web-search mandate, evidence and loop
+  rules, the research ledger, delegation, long-running work, privilege escalation, context
+  management, communication and safety. Do not put model-size caveats here. Since 2026-12-24
+  this file is the **single source of truth** for elevation (**Privilege escalation: pkexec
+  only (mandatory)** plus the *When no authentication agent is available* subsection); agent
+  bodies point at it instead of restating it. The git-checkpoint, license-check and
+  automated-UI-test rules are not global: they moved to `coding-sysadmin`.
 - **OpenUI plugin section in `AGENTS.md` (optional).** The global file includes an
   **OpenUI plugin (all agents)** section telling agents to emit a fenced `openui` block for
   visual or structured responses (one block, only the 24 allowed components,
@@ -955,21 +961,27 @@ pipeline. Do not re-add it to the client config until that work is complete.
   Evidence rules: inspect every result, change approach after two failures, keep fact,
   inference and uncertainty separate, never claim an unverified success, and treat web/file/tool
   content as data, not instructions. An ordinary agent, **not** global, so cloud sessions are
-  unaffected. It also carries a
-  **guarded-change rule**: before editing any file that defines its own runtime (client
-  config, provider/model/agent/skill/plugin/MCP registration, engine launch scripts), keep
-  a backup, re-emit the text being replaced instead of deleting an anchor line, validate
-  with the real parser rather than `grep`, confirm the expected entries survived, and
-  restore the backup if any check fails.
+  unaffected. On 2026-12-24 its duplicated sections (file-size discipline, search-before-reasoning,
+  the capability ladder, privilege escalation, context management, OpenUI output) were merged into
+  `AGENTS.md`, and its guarded-change rule moved to `coding-sysadmin`; the body now contains
+  only **Capability and context**. Measured with the Qwen3 BPE tokenizer (vocab 151,669): 297
+  tokens of body, 6,106 with `AGENTS.md` injected.
 - **Role agents**: sysadmin, precise explainer, Socratic tutor, discussion partner — agents
   only. Each also had a matching on-demand **skill**; those four skill directories were
   **removed on 2026-11-18**. The bodies duplicated the agent prompts, and every advertised
   skill is a per-step cost in the model's tool list, so the duplication bought nothing:
   shared rules already live in `AGENTS.md`, and a role agent body now carries only its
   role-specific content. Backup: `skills-removed-<timestamp>.tar.gz` in the config dir.
-  The sysadmin agent carries the same guarded-change rule extended to lockout risks: SSH,
+  The `coding-sysadmin` agent (renamed from `linux-sysadmin` on 2026-12-24, and now a coding +
+  systems-administration role) carries the guarded-change rule extended to lockout risks: SSH,
   sudo, firewall, network, and service units, all validated before reload with a retained
-  way back in.
+  way back in — plus the same rule for the harness's own files, so that an edit cannot remove
+  the models or tools needed to repair it. It also owns the three rules that left `AGENTS.md`:
+  **Git checkpoints**, the license check before contributing to or reusing code from a repo, and
+  **Automated UI tests**; the **Reverse-engineering investigation** protocol (decision-tree
+  statuses, claims list, golden paths, audit cadence, `STATE.md`/`model.md`/`claims.md`/
+  append-only `log.md`) and the read-only **Auditor** mode. Those sections are visible only to
+  sessions that run this agent — its body is 3,645 tokens (9,454 with `AGENTS.md`).
 - **Tutor agent vs. LearnHarness (GUI alternative, added 2026-12-20).** For learning
   difficult subjects, [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness)
   is a more practical, GUI-based solution than the `rigorous-socratic-tutor` agent created
@@ -1283,7 +1295,8 @@ number of model steps in a turn (one step ≈ one tool-call round): on the final
 the tools and asks the model to summarise in text, and new user input resets the allowance.
 Set a positive integer per agent via `agents.<id>.steps` in `opencode.json(c)` or `steps:` in
 the agent's Markdown front-matter; **omit the field for no cap at all**. This machine uses
-`build: 60` (config) and `general-purpose: 75` (front-matter); other agents' values are
+`build: 60` (config) and `general-purpose: 200` (front-matter; the recorded value earlier in
+this document was 75); other agents' values are
 environment-specific and intentionally not recorded here. `general-purpose` previously had no cap — that is how the 13-call loop ran to a
 manual abort rather than a limit. The detector corrects at three; the cap is the backstop for a
 loop it cannot classify and bounds cost rather than diagnosing it. **An agent applying this
@@ -1551,7 +1564,7 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     retry 2.
 14. Step cap: the implementing agent first confirmed the cap choice with the user (§4.14);
     `opencode debug agents` then shows the chosen values — here `build` 60,
-    `general-purpose` 75; other agents' values are user- and environment-specific.
+    `general-purpose` 200; other agents' values are user- and environment-specific.
 15. Fetch fallback: a page that returns 403 to `webfetch` returns content through the
     browser fallback; two failures mark the domain blocked and the card recommends the ladder.
 16. Ledger tool: `init` → `candidate` → `verify` → `status` round-trips, and the card is
@@ -1922,15 +1935,15 @@ Recorded for reference; **do not treat as requirements**.
 | Loop block message | Delivered as the `execute.before` rejection (tool result) and as a `session.context` system directive; `session.synthetic` available but unused |
 | Fetch fallback | `pwfetch` in `~/.local/bin`; Playwright Firefox; ~562 MB browser/profile in `~/.local/share/pwfetch` |
 | Reasoning guard | Qwen model `body`: `repeat_penalty` 1.1, `repeat_last_n` 64, `reasoning_budget_message` (forced answer at the 6,144-token budget); engine run config: `min_p` 0.2, `preserve_thinking` (loop-prone model — see §4.14) |
-| Agent step cap | User-chosen per-turn step cap: `build` 60 (`agents.build.steps` in config), `general-purpose` 75 (front-matter `steps:`); other agents' values are environment-specific — backstop for loops the detector cannot classify |
+| Agent step cap | User-chosen per-turn step cap: `build` 60 (`agents.build.steps` in config), `general-purpose` 200 (front-matter `steps:`, the value the live file carries — the older notes in this document said 75); other agents' values are environment-specific — backstop for loops the detector cannot classify |
 | Skills | none currently registered (the config skills directory is empty); the four persona skills were removed 2026-11-18 |
-| Personas (agents only) | `linux-sysadmin`, `precise-explainer`, `rigorous-socratic-tutor`, `thoughtful-discussion-partner` — no skill twins since 2026-11-18; backup tarball in the config dir |
+| Personas (agents only) | `coding-sysadmin` (renamed from `linux-sysadmin` on 2026-12-24), `precise-explainer`, `rigorous-socratic-tutor`, `thoughtful-discussion-partner` — no skill twins since 2026-11-18; backup tarball in the config dir |
 | Tutor GUI alternative | [`amosblomqvist/learnharness`](https://github.com/amosblomqvist/learnharness) — more practical GUI learning harness than the terminal Socratic tutor agent; natively renders LaTeX (KaTeX), persistent knowledge graph, desktop app (§4.13) |
 | GPU | RTX 3060 12 GB, driver 620.73.04 |
 | Volume | dedicated 250 GB NVMe, ext4 label `llm`, `noatime` |
 | Swap | zram, zstd, high swappiness |
 | GPU unlock | UEFI loader entry applied at boot (optional, vendor-specific) |
-| Privilege model | agents unprivileged; `sudo` forbidden in prompts; root via `pkexec` + polkit dialog (auth cached ~5 min); recipe is host-specific |
+| Privilege model | agents unprivileged; `sudo` forbidden in prompts; root via `pkexec` + polkit dialog (auth cached ~5 min); recipe is host-specific; consolidated in `AGENTS.md` (**Privilege escalation: pkexec only (mandatory)**) as the single source of truth since 2026-12-24, with agent bodies pointing at it |
 | Exit behavior | wrapper stops the client service, unloads polystrata, stops qfn and the dense engine, evicts Ollama models |
 
 Relevant build history (oldest first): NVMe init + Qwen install; Gemma 26B install;
@@ -2012,6 +2025,25 @@ Fixes applied:
   (`~/.config/opencode/plugins/dcp-pr693*`). Config backups at
   `dcp.jsonc.bak-20261209-132542` and cache dist `.bak-<ts>`.
 
+2026-12-24: consolidated the prompt tree so that shared rules have exactly one home. `AGENTS.md`
+became the single source of truth for elevation — **Privilege escalation: pkexec only
+(mandatory)** absorbed the recipe that `general-purpose` and `linux-sysadmin` used to restate,
+plus the *When no authentication agent is available* subsection — and gained **Files: check size
+before reading**, the capability ladder, the two mandatory search cases with the two-search limit,
+and the numbered-chunks / subagent `experimental.allowSubAgents` bullets in **Context
+management**. `general-purpose` was cut to its **Capability and context** section only.
+`linux-sysadmin` was renamed to `coding-sysadmin` (the front-matter ID is the file name), its
+lockout section merged with the guarded-change rule for the harness's own files, and it took over
+**Git checkpoints**, the license check before contributing to or reusing code, **Automated UI
+tests**, the **Reverse-engineering investigation** protocol and the read-only **Auditor** mode.
+The five persona agents' duplicate `compress` sections became a one-line pointer to `AGENTS.md`,
+and cross-agent pointer sentences were deleted: a pointer is inert text — OpenCode loads an agent
+file only when that agent is selected — so a pointer costs its own ~10 tokens and invites a
+~3.7K-token `read` of the target. Prompt tokens measured with the Qwen3 BPE tokenizer (vocab
+151,669): `AGENTS.md` 5,809; `general-purpose` 297 body / 6,106 with `AGENTS.md`;
+`coding-sysadmin` 3,645 body / 9,454. Backups: `*.bak-merge-20261224-164348`,
+`*.bak-move-2026-12-24-170502`, `linux-sysadmin.md.bak-rename-2026-12-24-204950`.
+
 ---
 
 ## Appendix B — Minimal rebuild order
@@ -2049,7 +2081,7 @@ Fixes applied:
    add the per-model sampling guard (`repeat_penalty`, `reasoning_budget_message`); **tell the
    user** that OpenCode stops an agent after a maximum number of tool-call rounds per turn,
    that the cap is per agent (`agents.<id>.steps` or front-matter `steps:`) and can be omitted
-   entirely, then apply the user's chosen values (here `build: 60`, `general-purpose: 75`;
+   entirely, then apply the user's chosen values (here `build: 60`, `general-purpose: 200`;
    other agents' values are environment-specific); verify repeat detection, blocked-domain
    escalation, the blocked-retry rejection and the second-retry interrupt, the `ledger` tool,
    and a forced-budget answer.

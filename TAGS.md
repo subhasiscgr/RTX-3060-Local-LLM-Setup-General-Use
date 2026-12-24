@@ -101,7 +101,7 @@ file for a task.
 | `llmsetup-current.md` | authoritative, manifest | inference-engine, moe, dense, client, provider, memory, session-search, plugin, mcp, agents, skills, loop-prevention, system-optimization, secrets, document-processing | rebuild, verify, configure, operate, troubleshoot, explain, tune | current, supersedes, warning |
 | `llmsetup-onepage.md` | derived, quick-reference | inference-engine, memory, session-search, loop-prevention, plugin, mcp, agents, skills, secrets, document-processing | rebuild, verify, configure | current, superseded-by, warning |
 | `llmsetup-custom-code.md` | recovery-archive, appendix | plugin, loop-prevention, mcp, web-search, inference-engine, client, privilege-escalation, gpu, boot, secrets | restore, configure, operate, explain | current, warning |
-| `llmsetup-agent-prompts.md` | verbatim, appendix | agents, skills, memory, loop-prevention, privilege-escalation, web-search, secrets | rebuild, configure, explain | current, historical |
+| `llmsetup-agent-prompts.md` | verbatim, appendix | agents, skills, memory, loop-prevention, privilege-escalation, web-search, secrets, reverse-engineering, auditor | rebuild, configure, explain | current, historical |
 | `flash_next.md` | implementation-snapshot, measurement, decision-record | inference-engine, moe, model, quantization, gpu, client, boot, system-optimization | configure, operate, tune, explain | current |
 | `prefill.md` | measurement, decision-record | moe, dense, model, quantization, gpu, inference-engine, client, apple-silicon | tune, explain | current, historical |
 | `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, metal, inference-engine | explain, tune | not-installed, experiment, historical |
@@ -119,6 +119,9 @@ file for a task.
 - **`rebuild`** → `llmsetup-onepage.md`, then `llmsetup-current.md`.
 - **`restore`** → `llmsetup-custom-code.md` (inventory maps artifact → live path → hash).
 - **`verbatim` / `agents` / `skills`** → `llmsetup-agent-prompts.md`.
+- **`reverse-engineering` / `auditor`** → `llmsetup-agent-prompts.md` (the `coding-sysadmin`
+  body: investigation protocol, decision-tree statuses, golden paths, audit cadence, and the
+  read-only auditor mode).
 - **`tune` / `quantization` / `context`** → `flash_next.md`, `prefill.md`, `unsloth.md`;
   on Apple Silicon also `mac_bench.md`.
 - **`apple-silicon` / `metal` / `mlx` / `splash`** → `mac_bench.md` (full M4/16 GB benchmarks,
