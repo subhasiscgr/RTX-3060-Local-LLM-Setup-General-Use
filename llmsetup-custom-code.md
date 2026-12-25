@@ -5125,3 +5125,182 @@ The Qwen3.6-35B-A3B and Inkling 2 Mini model files, their launch configs and the
 provider entries were removed. Their binaries/engines remain installed. The former
 `/mnt/llm/polystrata/strata-qwen36-ud-q4_k_m.json` block was deleted from this archive rather
 than kept as a stale live path.
+
+## 11. Memory-extraction gatekeeper (added 2026-12-25)
+
+opencode-mem idle auto-capture is routed through a local gate so that memory extraction never
+runs against the live strata engine (a cold full prefill on the primary agent) and runs on the
+MiniCPM VM only when strata is down. Gate = stdlib-only proxy + user unit; the strata launch
+scripts evict the QEMU guests before starting the engine.
+
+| File | Role | Live path |
+|---|---|---|
+| `mem-gatekeeper.py` | Gate proxy on 127.0.0.1:8092 (755) | `/home/subhasis/.local/bin/mem-gatekeeper.py` |
+| `mem-gatekeeper.service` | User unit, `Restart=on-failure` | `~/.config/systemd/user/mem-gatekeeper.service` |
+| `evict_vms()` | VM eviction at engine start | `/mnt/llm/run-gyro-m.sh` (function line 58, call line 65), `/mnt/llm/run-deepseek41.sh` (function line 40, call line 47) |
+
+`~/.local/bin/mem-gatekeeper.py`:
+
+```python
+#!/usr/bin/env python3
+"""Memory-extraction gatekeeper for opencode-mem.
+
+opencode-mem sends its capture/profile/dedup requests here (memoryApiUrl =
+http://127.0.0.1:8092/v1). The gate answers instead of the extraction model:
+
+  - Strata is up (:8085 /health answers 200)  -> 503 "deferred: strata running".
+    opencode-mem records a failed attempt and keeps the prompt uncaptured, so
+    the queue drains on a later idle. Nothing hits the 32 GiB engine.
+  - Strata is down -> boot llama-adapter.service (MiniCPM5-2B, :8081) and
+    proxy the request to it, until :8081 answers (503 "booting" while not).
+
+Env overrides: STRATA_HEALTH_URL, UPSTREAM_URL, PORT, ADAPTER_UNIT, TTL_MS.
+"""
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STRATA_HEALTH = os.environ.get("STRATA_HEALTH_URL", "http://127.0.0.1:8085/health")
+UPSTREAM = os.environ.get("UPSTREAM_URL", "http://127.0.0.1:8081/v1")
+PORT = int(os.environ.get("PORT", "8092"))
+ADAPTER_UNIT = os.environ.get("ADAPTER_UNIT", "llama-adapter.service")
+TTL = float(os.environ.get("TTL_MS", "3000")) / 1000.0
+LOG = os.path.expanduser(os.environ.get("GATE_LOG", "~/.local/log/mem-gatekeeper.log"))
+BOOT_CMD = ["systemctl", "--user", "start", ADAPTER_UNIT]
+
+_probe = {"ts": 0.0, "up": False}
+_booted = {"ts": 0.0}
+
+
+def _log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def _http(url, data=None, timeout=8.0):
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def strata_up():
+    now = time.monotonic()
+    if now - _probe["ts"] < TTL:
+        return _probe["up"]
+    try:
+        status, _ = _http(STRATA_HEALTH, timeout=2.0)
+        up = status == 200
+    except Exception:
+        up = False
+    _probe.update(ts=now, up=up)
+    return up
+
+
+def ensure_adapter():
+    now = time.monotonic()
+    if now - _booted["ts"] < 60.0:
+        return
+    _booted["ts"] = now
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={env['XDG_RUNTIME_DIR']}/bus")
+    try:
+        subprocess.run(BOOT_CMD, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        _log(f"started {ADAPTER_UNIT}")
+    except Exception as exc:
+        _log(f"adapter start failed: {exc}")
+
+
+def defer(handler, message):
+    body = json.dumps({"error": {"type": "server_error", "message": message}}).encode()
+    handler.send_response(503)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+    _log(f"defer {handler.path}: {message}")
+
+
+class Gate(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _handle(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = self.rfile.read(length) if length else None
+        if strata_up():
+            defer(self, "memory extraction deferred: strata running")
+            return
+        ensure_adapter()
+        target = UPSTREAM + self.path[len("/v1"):] if self.path.startswith("/v1") else UPSTREAM + self.path
+        try:
+            status, body = _http(target, data=payload, timeout=float(self.headers.get("x-gate-timeout", 300)))
+        except urllib.error.HTTPError as exc:
+            status, body = exc.code, exc.read()
+        except Exception as exc:
+            defer(self, f"memory extraction deferred: booting {ADAPTER_UNIT} ({type(exc).__name__})")
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == "__main__":
+    _log(f"gate listening on 127.0.0.1:{PORT} strata={STRATA_HEALTH} upstream={UPSTREAM}")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Gate).serve_forever()
+```
+
+`~/.config/systemd/user/mem-gatekeeper.service`:
+
+```ini
+[Unit]
+Description=Memory-extraction gatekeeper for opencode-mem (defers while Strata is running)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/subhasis/.local/bin/mem-gatekeeper.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+`/mnt/llm/run-gyro-m.sh` (the `evict_vms()` addition, added 2026-12-25; identical in
+`run-deepseek41.sh`):
+
+```sh
+evict_vms() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  systemctl --user stop --no-block llama-adapter.service llama-vm.service >/dev/null 2>&1 || true
+}
+
+...
+case "${1:-start}" in
+  start)
+    evict_vms
+```
+
+Restore notes: `chmod 755 ~/.local/bin/mem-gatekeeper.py`, `systemctl --user daemon-reload &&
+systemctl --user enable --now mem-gatekeeper.service`, and point opencode-mem's `memoryApiUrl`
+and `memoryProviders.minicpm-vm.apiUrl` at `http://127.0.0.1:8092/v1`
+(see `llmsetup-current.md` §4.10.4).

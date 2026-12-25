@@ -565,6 +565,15 @@ the server process, or switch to a *different* installed model and back, which g
 the config loader. Verify against the running process (`/proc/<pid>/cmdline`), not the file:
 a config written after the process started is not in effect, however valid it looks.
 
+**VM eviction at engine start (2026-12-25):** both launch scripts (`run-gyro-m.sh`,
+`run-deepseek41.sh`) call `evict_vms()` before the pkexec launch —
+`systemctl --user stop --no-block llama-adapter.service llama-vm.service`. The QEMU guests
+(~2.6 GB each) are the kernel OOM's preferred victim (`oom_score_adj=200`), and an engine
+dying inside the shared tmux scope takes the pane's shell with it (§7). Eviction is
+best-effort (`|| true`: the user manager may not be reachable from the root launch path).
+The gatekeeper re-boots the adapter when strata goes down, so memory capture still works.
+
+
 ### 4.7 Client provider registration
 
 Register each engine as its own OpenAI-compatible provider, with one model entry per
@@ -913,6 +922,34 @@ when the wrapper is bypassed or the process is killed.
 > **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
 > is being rebuilt and will get its own Markdown file in this directory once it is workable.
 
+#### 4.10.4 Memory-extraction gatekeeper (2026-12-25)
+
+- **Why:** idle auto-capture hitting the live strata engine forces a cold full prefill on the
+  primary agent (serial turns, `-np 1`), and extraction on MiniCPM's VM would contend with the
+  engine's ~32.5 GiB RSS for the 46 GB of RAM. Capture must therefore DEFER while strata runs,
+  then drain on MiniCPM once strata is down.
+- **The gate:** stdlib-only proxy `~/.local/bin/mem-gatekeeper.py` (user unit
+  `mem-gatekeeper.service`, `Restart=on-failure`) listens on `127.0.0.1:8092`. opencode-mem's
+  `memoryApiUrl` and `memoryProviders.minicpm-vm.apiUrl` point at `http://127.0.0.1:8092/v1`.
+  - While strata answers 200 on `:8085/health` (3 s TTL cache), the gate returns `503` with
+    `{"error":{"type":"server_error","message":"memory extraction deferred: strata running"}}`.
+    opencode-mem records a failed attempt and leaves the prompt queued in its SQLite store —
+    nothing is lost.
+  - When strata is down, the gate runs `systemctl --user start llama-adapter.service`
+    (60 s boot dedupe; exports `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`), then proxies
+    `/v1/*` → `http://127.0.0.1:8081/v1`; if the adapter is not answering yet it returns
+    `503` "booting". The queue drains on the next idle.
+- **Verified:** deferral confirmed (503 while strata runs); a throwaway test instance with the
+  health URL pointed at a dead port booted `llama-adapter.service`, warmed MiniCPM in ~10 s and
+  proxied a real completion — HTTP 200, ~230 tok/s prompt / ~39 tok/s decode. Test instance
+  removed. End-to-end idle capture through the gate is pending a strata stop (this session runs
+  on strata and must not be interrupted).
+- **Config keys** (`~/.config/opencode/opencode-mem.jsonc`): `memoryApiUrl` +
+  `memoryProviders.minicpm-vm.apiUrl` → `http://127.0.0.1:8092/v1`;
+  `showAutoCaptureToasts: false`; `autoCaptureIdleDelayMs: 60000`.
+- **The gate never toggles the plugin.** The `plugins` array is the enable switch; the gate
+  decides WHEN extraction runs. Full stop only via `autoCaptureEnabled: false`.
+
 ### 4.12 MCP wiring
 
 - Register servers as `remote` (HTTP + headers) or `local` (stdio command).
@@ -945,6 +982,16 @@ pipeline. Do not re-add it to the client config until that work is complete.
   installs the plugin** (local path `/home/subhasis/opencode-openui-tui`); without the plugin
   the block is not rendered. In its current state the plugin is monochrome (no theme
   colouring).
+- **Heads-up display plugin (optional, `cli.json`).** `@banburist/opencode-headsup`
+  ("OpenCode Heads Up", v0.5.0, MIT, github.com/charlesnutter/opencode-headsup) pins live
+  inference telemetry to the TUI sidebar: turn/session figures read straight from the engine
+  (tok/s, prefill, cache, speculative-decoding values), a collapsible sidebar showing the last
+  turn + session so far, and a details dialog with Turn / Session / History tabs; sub-agents
+  are counted separately; remote models get the core figures from OpenCode's own data layer.
+  It is a **TUI/CLI-level plugin registered in `~/.config/opencode/cli.json`**
+  (`"plugins": ["<local path>"]`) — NOT in the server `plugins` array. The npm package install
+  failed (registry 404), so it is installed from the local path `/home/subhasis/opencode-headsup`.
+
 - **Compact-model agent** (`general-purpose`, mode `all`): tells the model it is not a
   frontier 700B/1M-context model. Search before reasoning — two cases are mandatory
   (recent/current information, and technical terms it does not fully understand) — with a
@@ -1811,6 +1858,16 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
 
 ---
 
+- **Kernel global OOM inside a shared tmux scope** → the engine (31.5 GiB, `oom_score_adj=0`)
+  was killed by kswapd0's global OOM while running inside the `tmux-spawn-*.scope` unit systemd
+  creates for the pane; systemd marks the scope `oom-kill` and tears down the whole cgroup —
+  so the pane's `fish` died WITH the engine, not a shell. tmux + shells (~9 MB) are negligible;
+  the kernel picks the biggest process in the invoking cgroup (the engine), while QEMU guests
+  (`adj=200`) are the preferred global victim. Remedies: run the engine in its own systemd scope
+  with `MemoryHigh`/`MemoryMax` (`systemd-run --user --unit=…`), keep the VMs evicted while the
+  engine runs (launch-script `evict_vms()`), add zram headroom, free RAM during builds.
+
+
 ## 8. File map (portable)
 
 ```
@@ -2045,6 +2102,13 @@ file only when that agent is selected — so a pointer costs its own ~10 tokens 
 `*.bak-move-2026-12-24-170502`, `linux-sysadmin.md.bak-rename-2026-12-24-204950`.
 
 ---
+
+**Addendum (2026-12-25):** gatekeeper live on `127.0.0.1:8092`
+(`~/.local/bin/mem-gatekeeper.py` + enabled `~/.config/systemd/user/mem-gatekeeper.service`);
+`evict_vms()` at line 58 (function, call line 65) of `/mnt/llm/run-gyro-m.sh` and line 40
+(function, call line 47) of `/mnt/llm/run-deepseek41.sh`; opencode-mem endpoints retargeted to
+the gate (`opencode-mem.jsonc`); headsup plugin registered in `~/.config/opencode/cli.json`.
+
 
 ## Appendix B — Minimal rebuild order
 

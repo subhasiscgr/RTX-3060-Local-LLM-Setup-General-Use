@@ -523,19 +523,72 @@ plain text.
   Every defined variable (except `root`) must be referenced from `root` or it is silently dropped.
 - Static display only: never invent components or props, and do not use forms, buttons, actions,
   `$state`, queries/mutations, tool calls, or HTML. Invalid output renders as an error box.
-- Minimal shape:
-  ```openui
-  root = Root([
-    Title("Heading", "h1"),
-    Table(["Column A", "Column B"], [["value 1", "value 2"]]),
-    Callout("Important note.", "info", "Note")
-  ])
-  ```
-- Full syntax, signatures, and examples: `/home/subhasis/opencode-openui-tui/src/generated/system-prompt.md`.
-  Read that file before writing complex UI; component source of truth: `/home/subhasis/opencode-openui-tui/src/library.ts`.
-~~~
 
----
+### OpenUI Lang strict cheat sheet (prevents "invalid for terminal library")
+
+These are the exact parser failure modes — avoid all of them:
+
+- **Positional arguments ONLY.** `Callout("msg", "info", "Title")`, never `Callout("msg", tone: "info")`
+  or `Callout("msg", tone="info")`. Colon and `name=` syntax produce parse errors or silently
+  drop arguments.
+- **Types are enforced by the schema.** Every Table cell, KeyValue `value`, List item, Title/Text/
+  Badge/Callout string, and Metric value must be a **quoted string**: write `"42"`, `"1.4s"`,
+  not `42`. Numbers are allowed only where the signature says `number` (chart `value`, Progress
+  `value`, Image width/height, Row gap, chart height).
+- **KeyValue items must be objects:** `KeyValue([{ label: "A", value: "B" }])` — never a bare
+  string array.
+- **Table rows are string arrays matching columns:** `Table(["A","B"], [["1","2"]])`.
+- **Steps items:** `{ title: "One", status: "pending"|"active"|"done"|"error", detail?: "..." }`.
+- **Charts:** data is `[{ label: "...", value: 12 }]` (value is a number); PieChart uses `slices`;
+  Sparkline uses `data: [1,2,3]`; StackedBar uses `segments`.
+- **No invented components.** Only the 24 names listed above exist. Never use `Form`, `Input`,
+  `Button`, `Link`, `Markdown`, etc.
+- Strings are double-quoted with `\n` escapes; no comments; one statement per line.
+- Prefer a safe subset for anything non-trivial: `Root`, `Title`, `Text`, `List`, `KeyValue`,
+  `Table`, `Callout`, `CodeBlock`. Charts, `Tree`, `StackedBar`, `Steps` have nested shapes that
+  are easy to get wrong — use them only when a table/list cannot express the content.
+
+Signatures (positional, `?` = optional):
+
+- `Root(children: any[])` — must be the root; `children` is an array.
+- `Row(children: any[], gap?: number)` — use sparingly.
+- `Card(title?: string, children: any[])` — note title comes FIRST.
+- `Title(text: string, level?: "h1"|"h2"|"h3")`
+- `Text(text: string, tone?: "default"|"muted"|"success"|"warning"|"error")`
+- `Badge(text: string, tone?: "neutral"|"info"|"success"|"warning"|"error")`
+- `Callout(text: string, tone?: "info"|"success"|"warning"|"error", title?: string)`
+- `KeyValue(items: {label: string, value: string}[])`
+- `Table(columns: string[], rows: string[][], caption?: string)`
+- `List(items: string[], ordered?: boolean)`
+- `Divider()`
+- `CodeBlock(code: string, language?: string)`
+- `BarChart(title?: string, data: {label: string, value: number}[])`
+- `LineChart(title?: string, data: {label: string, value: number}[], height?: number)`
+- `AreaChart(title?: string, data: {label: string, value: number}[], height?: number)`
+- `PieChart(title?: string, slices: {label: string, value: number}[])`
+- `Progress(label?: string, value: number, max?: number, tone?: "neutral"|"info"|"success"|"warning"|"error")`
+- `Metric(label: string, value: string, delta?: string, tone?: "neutral"|"info"|"success"|"warning"|"error", helpText?: string)`
+- `StackedBar(title?: string, segments: {label: string, value: number, tone?: string}[])`
+- `Sparkline(label?: string, data: number[], tone?: string)`
+- `Steps(title?: string, steps: {title: string, status: "pending"|"active"|"done"|"error", detail?: string}[])`
+- `Tree(title?: string, nodes: any[])` — nodes are `{ label: string, children?: [...] }`
+- `Image(src: string, alt?: string, width?: number, height?: number, fit?: "fit"|"cover"|"fill")`
+- `Point(label: string, value: number)` — only inside chart data, not a standalone child.
+
+Verified-good canonical template (parses with zero errors):
+
+```openui
+root = Root([
+  Title("Heading", "h1"),
+  List(["First point", "Second point"]),
+  KeyValue([{ label: "Key", value: "Value" }]),
+  Table(["Column A", "Column B"], [["value 1", "value 2"]]),
+  Callout("Important note.", "info", "Note")
+])
+```
+
+- Full syntax and examples: `/home/subhasis/opencode-openui-tui/src/generated/system-prompt.md`.
+  Read that file before writing complex UI; component source of truth: `/home/subhasis/opencode-openui-tui/src/library.ts`.
 
 ## Part 1 — Agents
 
