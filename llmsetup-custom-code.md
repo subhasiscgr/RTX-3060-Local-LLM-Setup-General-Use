@@ -5304,3 +5304,41 @@ Restore notes: `chmod 755 ~/.local/bin/mem-gatekeeper.py`, `systemctl --user dae
 systemctl --user enable --now mem-gatekeeper.service`, and point opencode-mem's `memoryApiUrl`
 and `memoryProviders.minicpm-vm.apiUrl` at `http://127.0.0.1:8092/v1`
 (see `llmsetup-current.md` §4.10.4).
+
+## 12. Engine systemd scope wrapper (added 2026-12-25)
+
+The pkexec launch in both strata scripts is wrapped in `systemd-run --system --scope` so the
+engine gets its own cgroup with a memory ceiling (`MemoryHigh=38G`, `MemoryMax=42G`): a full
+cgroup OOM kills ONLY the engine — the pane's shell and the desktop survive — and the scope
+removes itself when the last engine process exits. `run-deepseek41.sh` is identical with
+`--unit=strata-dsv41` (exec line 61; gyro exec line 92). See `llmsetup-current.md` §4.6, §7.
+
+`/mnt/llm/run-gyro-m.sh` (start branch):
+
+```sh
+    # Run the engine in its own systemd SCOPE (2026-12-25). The pane's tmux-spawn scope
+    # shares the engine, its pane shell and the desktop in one cgroup: a global OOM kills
+    # the engine, systemd marks the scope oom-kill, and the whole scope — including the
+    # terminal — dies. Inside systemd-run --system --scope strata-engine the engine is a
+    # unit of its own: MemoryHigh=38G throttles reclaim, MemoryMax=42G OOM-kills ONLY
+    # the engine when the cgroup is full (the pane shell and the desktop survive), and
+    # the scope removes itself when the last engine process exits (strata launch --stop).
+    # pkexec runs systemd-run as root; root creates system units without a polkit prompt.
+exec /usr/bin/pkexec /usr/bin/systemd-run --system --quiet --unit=strata-engine --scope \
+        --property=MemoryHigh=38G --property=MemoryMax=42G \
+        "$NAMESPACE_WRAPPER" \
+        --ld-library-path "$ENGINE_DIR" \
+        -- /usr/bin/env \
+             STRATA_ENGINE_BACKEND=cuda \
+             STRATA_HC_Q8_TC=0 \
+             STRATA_HC_Q8_BF16TC=0 \
+             STRATA_ROUTE_TAIL_SKIP=${STRATA_ROUTE_TAIL_SKIP:-7} \
+             STRATA_ROUTE_PRIOR=1.5 \
+             "$STRATA_BIN" launch \
+          --model-path "$MODEL" --model gyro-m --family gyro \
+          --data-dir "$DATA" \
+          --context 128k --kv int8 \
+          --vision cpu --drafting off --mtp off \
+          --tune skip --access local --port 8085 \
+          --yes --no-tui
+```

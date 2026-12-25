@@ -573,6 +573,13 @@ dying inside the shared tmux scope takes the pane's shell with it (§7). Evictio
 best-effort (`|| true`: the user manager may not be reachable from the root launch path).
 The gatekeeper re-boots the adapter when strata goes down, so memory capture still works.
 
+**Engine scope (2026-12-25):** the launch scripts wrap the pkexec launch in
+`systemd-run --system --scope` with `MemoryHigh=38G`, `MemoryMax=42G`, so the engine lives in
+its own cgroup instead of the pane's `tmux-spawn-*.scope`. Verified with a throwaway
+`systemd-run --system --scope --property=MemoryHigh=38G --property=MemoryMax=42G true` run
+(exit 0; transient scopes created by root need no polkit prompt — pkexec is the only dialog).
+Apply takes effect on the next engine start; the running engine keeps its current scope.
+
 
 ### 4.7 Client provider registration
 
@@ -1865,7 +1872,7 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   the kernel picks the biggest process in the invoking cgroup (the engine), while QEMU guests
   (`adj=200`) are the preferred global victim. Remedies: run the engine in its own systemd scope
   with `MemoryHigh`/`MemoryMax` (`systemd-run --user --unit=…`), keep the VMs evicted while the
-  engine runs (launch-script `evict_vms()`), add zram headroom, free RAM during builds.
+  engine runs (launch-script `evict_vms()`), add zram headroom, free RAM during builds. APPLIED 2026-12-25: both launch scripts wrap the pkexec launch in `systemd-run --system --scope` (`strata-engine` for Gyro-M, `strata-dsv41` for DeepSeek 4.1) with `MemoryHigh=38G`, `MemoryMax=42G`; a full cgroup OOM kills only the engine and the scope removes itself when the engine exits.
 
 
 ## 8. File map (portable)
@@ -2107,7 +2114,7 @@ file only when that agent is selected — so a pointer costs its own ~10 tokens 
 (`~/.local/bin/mem-gatekeeper.py` + enabled `~/.config/systemd/user/mem-gatekeeper.service`);
 `evict_vms()` at line 58 (function, call line 65) of `/mnt/llm/run-gyro-m.sh` and line 40
 (function, call line 47) of `/mnt/llm/run-deepseek41.sh`; opencode-mem endpoints retargeted to
-the gate (`opencode-mem.jsonc`); headsup plugin registered in `~/.config/opencode/cli.json`.
+the gate (`opencode-mem.jsonc`); headsup plugin registered in `~/.config/opencode/cli.json`; engine launch scope-wrapped at `run-gyro-m.sh` line 92 and `run-deepseek41.sh` line 61.
 
 
 ## Appendix B — Minimal rebuild order
