@@ -567,14 +567,6 @@ the server process, or switch to a *different* installed model and back, which g
 the config loader. Verify against the running process (`/proc/<pid>/cmdline`), not the file:
 a config written after the process started is not in effect, however valid it looks.
 
-**VM eviction at engine start (2026-12-25):** both launch scripts (`run-gyro-m.sh`,
-`run-deepseek41.sh`) call `evict_vms()` before the pkexec launch —
-`systemctl --user stop --no-block llama-adapter.service llama-vm.service`. The QEMU guests
-(~2.6 GB each) are the kernel OOM's preferred victim (`oom_score_adj=200`), and an engine
-dying inside the shared tmux scope takes the pane's shell with it (§7). Eviction is
-best-effort (`|| true`: the user manager may not be reachable from the root launch path).
-The gatekeeper re-boots the adapter when strata goes down, so memory capture still works.
-
 **Engine scope (2026-12-25):** the launch scripts wrap the pkexec launch in
 `systemd-run --system --scope` with `MemoryHigh=38G`, `MemoryMax=42G`, so the engine lives in
 its own cgroup instead of the pane's `tmux-spawn-*.scope`. Verified with a throwaway
@@ -945,41 +937,6 @@ when the wrapper is bypassed or the process is killed.
 > **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
 > is being rebuilt and will get its own Markdown file in this directory once it is workable.
 
-#### 4.10.5 Memory-extraction gatekeeper (2026-12-25)
-
-- **Why:** idle auto-capture hitting the live strata engine forces a cold full prefill on the
-  primary agent (serial turns, `-np 1`), and extraction on Dory's VM would contend with the
-  engine's ~32.5 GiB RSS for the 46 GB of RAM. Capture must therefore DEFER while strata runs,
-  then drain on Dory once strata is down.
-- **The gate:** stdlib-only proxy `~/.local/bin/mem-gatekeeper.py` (user unit
-  `mem-gatekeeper.service`, `Restart=on-failure`) listens on `127.0.0.1:8092`. To route
-  opencode-mem through it, set `memoryApiUrl` and `memoryProviders.dory-vm.apiUrl` to
-  `http://127.0.0.1:8092/v1`. **Current wiring (2026-12-26):** the live
-  `opencode-mem.jsonc` points directly at `http://127.0.0.1:8081/v1`, so the gate service is
-  active but bypassed; wire both keys to `:8092` if deferral while strata runs is wanted.
-  - While strata answers 200 on `:8085/health` (3 s TTL cache), the gate returns `503` with
-    `{"error":{"type":"server_error","message":"memory extraction deferred: strata running"}}`.
-    opencode-mem records a failed attempt and leaves the prompt queued in its SQLite store —
-    nothing is lost.
-  - When strata is down, the gate runs `systemctl --user start llama-adapter.service`
-    (60 s boot dedupe; exports `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`), then proxies
-    `/v1/*` → `http://127.0.0.1:8081/v1`; if the adapter is not answering yet it returns
-    `503` "booting". The queue drains on the next idle.
-- **Verified:** deferral confirmed (503 while strata runs); a throwaway test instance on the
-  earlier MiniCPM setup pointed the health URL at a dead port, booted `llama-adapter.service`,
-  warmed the model in ~10 s and proxied a real completion — HTTP 200, ~230 tok/s prompt /
-  ~39 tok/s decode. Dory on `:8081` has since been checked healthy through the adapter;
-  end-to-end idle capture through the gate still needs a strata stop.
-- **Config keys** (`opencode-mem.jsonc`): when using the gate, `memoryApiUrl` +
-  `memoryProviders.dory-vm.apiUrl` → `http://127.0.0.1:8092/v1`. Keep
-  `showAutoCaptureToasts` and `autoCaptureIdleDelayMs` as configured in the live file; the
-  current direct-wired file keeps toasts enabled.
-- **The gate never toggles the plugin.** The `plugins` array is the enable switch; the gate
-  decides WHEN extraction runs. Full stop only via `autoCaptureEnabled: false`.
-
-> **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
-> is being rebuilt and will get its own Markdown file in this directory once it is workable.
-
 ### 4.12 MCP wiring
 
 - Register servers as `remote` (HTTP + headers) or `local` (stdio command).
@@ -1012,30 +969,6 @@ pipeline. Do not re-add it to the client config until that work is complete.
   installs the plugin** (local path `/home/subhasis/opencode-openui-tui`); without the plugin
   the block is not rendered. In its current state the plugin is monochrome (no theme
   colouring).
-- **Heads-up display plugin (optional, `cli.json`).** `@banburist/opencode-headsup`
-  ("OpenCode Heads Up", v0.5.0, MIT, github.com/charlesnutter/opencode-headsup) pins live
-  inference telemetry to the TUI sidebar: turn/session figures read straight from the engine
-  (tok/s, prefill, cache, speculative-decoding values), a collapsible sidebar showing the last
-  turn + session so far, and a details dialog with Turn / Session / History tabs; sub-agents
-  are counted separately; remote models get the core figures from OpenCode's own data layer.
-  It is a **TUI/CLI-level plugin registered in `~/.config/opencode/cli.json`**
-  (`"plugins": ["<local path>"]`) — NOT in the server `plugins` array. The npm package install
-  failed (registry 404), so it is installed from the local path `/home/subhasis/opencode-headsup`.
-  **Crash on OpenCode 2.6.7 (2026-12-25).** The stock 0.5.0 plugin crashed the sidebar on
-  every render with the toast: `opencode-headsup crashed in slot sidebar.footer:
-  undefined is not an object (evaluating 'e.length')`. Root cause: on OpenCode 2.6.7 the
-  runtime `ctx.theme` values are colour strings or RGBA objects, but paths like
-  `text.action.primary` resolve to a *palette object*
-  (`{base,focused,selected,disabled,pressed,hovered}`), and the stock `themeColor()` returned
-  that whole object (it only rejected `undefined`/`null`/functions). Passed as a `<span>`
-  `style.fg`, the palette object makes OpenTUI throw the observed `e.length` error inside the
-  slot. **Fix:** commit `54e6675` on the local clone adds an `asColor()` guard in `tui.tsx`
-  (`themeColor` now returns `asColor(v)` only); the exact patch is archived in
-  `llmsetup-custom-code.md`. Verified by typecheck (`tsc --noEmit`) and an isolated
-  pty-captured TUI run: `details ›` and `last turn` render, zero crash toasts; the full bun
-  test suite was not run (bun not installed). Config backup:
-  `~/.config/opencode/cli.json.bak-headsup-local-2026-12-25-105843`.
-
 - **Compact-model agent** (`general-purpose`, mode `all`): tells the model it is not a
   frontier 700B/1M-context model. Search before reasoning — two cases are mandatory
   (recent/current information, and technical terms it does not fully understand) — with a
@@ -1905,14 +1838,17 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
 
 ---
 
-- **Kernel global OOM inside a shared tmux scope** → the engine (31.5 GiB, `oom_score_adj=0`)
-  was killed by kswapd0's global OOM while running inside the `tmux-spawn-*.scope` unit systemd
-  creates for the pane; systemd marks the scope `oom-kill` and tears down the whole cgroup —
-  so the pane's `fish` died WITH the engine, not a shell. tmux + shells (~9 MB) are negligible;
-  the kernel picks the biggest process in the invoking cgroup (the engine), while QEMU guests
-  (`adj=200`) are the preferred global victim. Remedies: run the engine in its own systemd scope
-  with `MemoryHigh`/`MemoryMax` (`systemd-run --user --unit=…`), keep the VMs evicted while the
-  engine runs (launch-script `evict_vms()`), add zram headroom, free RAM during builds. APPLIED 2026-12-25: both launch scripts wrap the pkexec launch in `systemd-run --system --scope` (`strata-engine` for Gyro-M, `strata-dsv41` for DeepSeek 4.1) with `MemoryHigh=38G`, `MemoryMax=42G`; a full cgroup OOM kills only the engine and the scope removes itself when the engine exits.
+- **RAM budget and build tasks (2026-12-26):** a resident engine (~32.5 GiB RSS on the 46 GB
+  machine) leaves the agent little memory headroom. Compilation tasks that require large
+  libraries (CUDA build tools, large node installs) crash when run alongside the engine: the
+  build tool and the engine compete for RAM and the kernel OOM fires. The QEMU VMs (~2.6 GB
+  each) do not save enough memory to help heavy tasks, so the VM-eviction + gatekeeper
+  mechanism was removed on 2026-12-26 (code archived, marked obsolete, in `llmsetup-custom-code.md`
+  §11). opencode-mem points directly at `http://127.0.0.1:8081/v1` and its extraction VM
+  (`llama-adapter.service`) runs in parallel with strata. The engine scope wrapper (§4.6) keeps
+  a cgroup OOM contained to the engine alone: `systemd-run --system --scope`
+  (`strata-engine`/`strata-dsv41`, `MemoryHigh=38G`, `MemoryMax=42G`); the scope removes itself
+  when the engine exits.
 
 
 ## 8. File map (portable)
@@ -2027,7 +1963,7 @@ Recorded for reference; **do not treat as requirements**.
 | Dense pidfile | `/mnt/llm/llamacpp-gemma12b.pid`, validated against `/proc/<pid>/cmdline` |
 | Embeddings (memory only) | in-process Transformers.js `nomic-embed-text-v1` (768-d) inside `opencode-mem`; no standalone embedding service, and web search removed its old embedding reranker |
 | Memory | `opencode-mem` 3.0.5, `~/.opencode-mem`, UI `127.0.0.1:4747` |
-| Memory LLM channel | dedicated OpenAI-compatible endpoint, not the session: `memoryProvider: "dory-vm"` (`openai-chat`, `http://127.0.0.1:8081/v1`), `memoryModel: "/mnt/models/Dory2.0-4B-last_loop.gguf"`, `memoryApiKey: "local-vm-no-auth"`, `memoryExtraParams: {"chat_template_kwargs":{"enable_thinking":false},"max_tokens":1024}`, `autoCaptureProviderOrder: "external-first"`, `autoCaptureIterationTimeout: 180000`, and **`opencodeProvider`/`opencodeModel` empty** so every profile path skips the client session. The :8092 extraction gate service is active but the live `memoryApiUrl` is direct `:8081` (see §4.10.5) |
+| Memory LLM channel | dedicated OpenAI-compatible endpoint, not the session: `memoryProvider: "dory-vm"` (`openai-chat`, `http://127.0.0.1:8081/v1`), `memoryModel: "/mnt/models/Dory2.0-4B-last_loop.gguf"`, `memoryApiKey: "local-vm-no-auth"`, `memoryExtraParams: {"chat_template_kwargs":{"enable_thinking":false},"max_tokens":1024}`, `autoCaptureProviderOrder: "external-first"`, `autoCaptureIterationTimeout: 180000`, and **`opencodeProvider`/`opencodeModel` empty** so every profile path skips the client session. The live `memoryApiUrl` is direct `:8081`; the extraction VM runs in parallel with the engine (gatekeeper removed 2026-12-26, §7) |
 | Memory model | **Dory2.0-4B** `BF16-SB-Q3_K_XL` with **`last_loop` KV** — guest file `/mnt/models/Dory2.0-4B-last_loop.gguf` (2,535,025,888 B, sha256 `232b1e71…`); architecture `dory2`, metadata `block_count 52`, `num_loops 3`, native ctx 262,144, served `-c 65536`; attention KV shared across loops (`recurrent_kv_cache_mode=last_loop`). GPU load measured **3,443 / 4,096 MiB** at `-np 1`, q8_0 K/V, flash-attn, `-t 2`; observed ~14–15 tok/s decode. `enable_thinking` is supported; memory disables it. **The GGUF needs to be rebuilt/re-packed with correct alignment to change its KV cache-mode metadata; do not hand-edit the tensor layout in place** (a naive 1-byte `per_loop`→`last_loop` edit misaligns tensor data and emits token 38). **Sharp-MiniCPM5-2B retired and deleted 2026-12-26** |
 | Memory VM runtime | llama.cpp fork `v1.2.0-dev` (build 1, commit `957aeb2`, branch `nemotron-academia`): `/root/llama-fork/build-cuda/bin/llama-server`, `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin`; flags `--no-mmproj --no-webui --repeat-penalty 1.10 --repeat-last-n 256 --presence-penalty 0.10 --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 256`. Stock `/opt/llama` b12845 cannot load `dory2` |
 | Memory endpoint | host adapter `127.0.0.1:8081` → guest `:8080`; `LLAMA_ADAPTER_IDLE_S=3600`; proxy upstream timeout 300 s; endpoints `/_adapter/status`, `/_adapter/start`, `/_adapter/release` |
@@ -2151,11 +2087,12 @@ file only when that agent is selected — so a pointer costs its own ~10 tokens 
 
 ---
 
-**Addendum (2026-12-25):** gatekeeper live on `127.0.0.1:8092`
-(`~/.local/bin/mem-gatekeeper.py` + enabled `~/.config/systemd/user/mem-gatekeeper.service`);
-`evict_vms()` at line 58 (function, call line 65) of `/mnt/llm/run-gyro-m.sh` and line 40
-(function, call line 47) of `/mnt/llm/run-deepseek41.sh`; opencode-mem endpoints retargeted to
-the gate (`opencode-mem.jsonc`); headsup plugin registered in `~/.config/opencode/cli.json`; engine launch scope-wrapped at `run-gyro-m.sh` line 92 and `run-deepseek41.sh` line 61.
+**Addendum (2026-12-25):** engine launch scope-wrapped at `run-gyro-m.sh` line 80 and
+`run-deepseek41.sh` line 49 (`systemd-run --system --scope`, `MemoryHigh=38G`,
+`MemoryMax=42G`). Removed 2026-12-26: the gatekeeper (`:8092`), `evict_vms()` and the
+opencode-mem gate retarget — the extraction VM runs in parallel with strata (see §7
+RAM-budget note; code archived as obsolete in `llmsetup-custom-code.md` §11).
+headsup plugin registered in `~/.config/opencode/cli.json`.
 
 
 ## Appendix B — Minimal rebuild order

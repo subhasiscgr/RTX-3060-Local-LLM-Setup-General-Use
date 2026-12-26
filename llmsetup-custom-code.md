@@ -5213,7 +5213,14 @@ provider entries were removed. Their binaries/engines remain installed. The form
 `/mnt/llm/polystrata/strata-qwen36-ud-q4_k_m.json` block was deleted from this archive rather
 than kept as a stale live path.
 
-## 11. Memory-extraction gatekeeper (added 2026-12-25)
+## 11. Memory-extraction gatekeeper (added 2026-12-25 — REMOVED 2026-12-26, code archived below, OBSOLETE)
+
+> **Obsolete (2026-12-26):** the gatekeeper and the `evict_vms()` block below were removed from
+> the live system — they did not save enough memory to help heavy tasks (the QEMU VMs hold ~2.6 GB
+> each), and the crashes were CUDA build tools running alongside the strata engine. opencode-mem
+> now points directly at `http://127.0.0.1:8081/v1` and its extraction VM runs in parallel with
+> strata. The code below is archived for reference only; do not deploy it. The line anchors given
+> in this section refer to the 2026-12-25 revision of the launch scripts (pre-removal).
 
 opencode-mem idle auto-capture was routed through a local gate so that memory extraction never
 runs against the live strata engine (a cold full prefill on the primary agent) and runs on the
