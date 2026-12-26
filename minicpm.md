@@ -1,36 +1,26 @@
-# MiniCPM5-2B on the VFIO GTX 970 — VM, adapter, and little-coder agent
+# Dory2.0-4B on the VFIO GTX 970 — VM, adapter, and little-coder agent (formerly MiniCPM5-2B)
 
-> **Current (2026-12-09).** The guest serves **`Sharp-MiniCPM5-2B-Q6_K_XL.gguf`**;
-> the filename replaces **Q5_K_XL** (and supersedes any older Q4 references).
-> The chosen agent is **little-coder**, chosen over **atomic-agent** and **goose**
-> because those agents had complications with tool calls. Atomic Agent and Goose
-> were removed; their formerly active OpenCode `minicpm` provider and `secondary`
-> agent were also removed. Little-coder uses provider **`llamacpp`**, model
-> **`Sharp-MiniCPM5-2B-Q6_K_XL.gguf`**, endpoint `http://127.0.0.1:8081/v1`.
-> **Shell whitelist restriction has been removed** by setting
-> `LITTLE_CODER_PERMISSION_MODE=accept-all`; shell commands no longer go through
-> little-coder's `SAFE_PREFIXES` whitelist in these sessions. **Privilege
-> escalation is pkexec-only**, explicitly **never `sudo`**; a mechanical block
-> rejects sudo-prefixed shell calls, and pkexec is used only for legitimate root
-> work after checks. Other safety guards, including write/read invariants, are
-> not implied to be disabled.
-
-Documented 2026-12-01. This is the small appliance that replaced the earlier
-`qwen2.5-0.5b` guest: one local model, one headless llama.cpp server, reached
-through a host-side adapter. No drafting, no vision, no web UI.
-
-> **2026-12-04: the model changed from Qwen3.5-4B to Sharp-MiniCPM5-2B.** The
-> filename `qwen4b.md` is kept for continuity with older references; the
-> appliance it describes now serves MiniCPM5-2B. See "Change log — 2026-12-04"
-> below and the Appendix on nvdriver.
-
-Updated 2026-12-02: guest RAM `-m 2560` → `-m 2646` (2.5 GiB usable); the
-host-side OOM is documented in "The guest OOM — precise cause" below.
-
-Updated 2026-12-02 (evening): serving context 65536 → 16384, CUDA graphs
-re-enabled (removed `GGML_CUDA_DISABLE_GRAPHS=1`), and the agent system prompt
-deleted. Measured ~3.7× faster prompt processing; see "Change log — 2026-12-02
-(evening)" below.
+> **Current (2026-12-26).** **Sharp-MiniCPM5-2B is retired and removed.** The guest serves
+> **Dory2.0-4B `BF16-SB-Q3_K_XL` with `dory2.recurrent_kv_cache_mode=last_loop`** as
+> `/mnt/models/Dory2.0-4B-last_loop.gguf` (`dory2` architecture, `num_loops=3`, 2,535,025,888 B;
+> sha256 `232b1e71be6fa361f1d4b17df7481e83891a90491da8f48021e11407ef9c6f44`). The stock
+> `/opt/llama` binary cannot load `dory2`; the guest unit runs the fork
+> `/root/llama-fork/build-cuda/bin/llama-server` (`v1.2.0-dev`, build 1, commit `957aeb2`) with
+> `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin`. Served at `-c 65536` with q8_0 KV, it uses
+> **3,443 / 4,096 MiB** VRAM and answered normal chat plus a native `save_memory` tool call.
+> The MiniCPM GGUF and its VM unit backups were deleted; see "Change log — 2026-12-26".
+>
+> **Little-coder** is the selected local agent; it registers the Dory model under provider
+> **`llamacpp`** as **`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf`** at
+> `http://127.0.0.1:8081/v1` (`contextWindow=65536`, `recurrent_kv_cache_mode=last_loop`).
+> **opencode-mem** uses the same VM endpoint as its memory LLM channel (`memoryProvider:
+> "dory-vm"`, `/mnt/models/Dory2.0-4B-last_loop.gguf`). The selected agent remains
+> little-coder (chosen over removed **atomic-agent** and **goose** because those agents had
+> tool-call complications). `LITTLE_CODER_PERMISSION_MODE=accept-all` removes only
+> little-coder's shell-whitelist restriction; **privilege escalation is pkexec-only, never
+> `sudo`**, and other guards (read-before-edit, write-refuses-existing, sudo blocking, loop
+> guards) remain. Parts below after the 2026-12-26 change log describe the retired MiniCPM
+> setup and are kept as history unless stated otherwise.
 
 ## Why a VM for this card
 
@@ -70,10 +60,11 @@ agent / CLI  ──HTTP──>  llama-adapter.py  (host, 127.0.0.1:8081)
                          │  hostfwd 2222 -> guest sshd (management)
                          │  hostfwd 8080 -> guest llama-server:8080
                          ▼
-                     /opt/llama/bin/llama-server
-                         │  -ngl 99, q8 KV, flash-attn on
+                     /root/llama-fork/build-cuda/bin/llama-server
+                         │  Dory2.0-4B last_loop, -c 65536, q8_0 KV
+                         │  -ngl 99, flash-attn on
                          ▼
-                     GTX 970 4 GB (2484 MiB used at -c 16384)
+                     GTX 970 4 GB (3443 MiB used at -c 65536)
 ```
 
 The agent only needs `http://127.0.0.1:8081`. The adapter owns GPU binding, VM
@@ -91,30 +82,30 @@ lifecycle, model warm-up, release, and HTTP proxying.
 | GPU | GTX 970 GM204, sm_52, 4096 MiB (4030 MiB seen by CUDA) | PCIe link is **x4** (max x16), so no CPU offload |
 | guest OS | Debian 13, kernel `6.12.118+deb13-amd64` | direct kernel boot (no GRUB/UEFI vars) |
 | driver | NVIDIA 580.126.09 | `nvidia.ko`, `nvidia_uvm.ko` |
-| llama.cpp | `b80ec40d0`, build 12845 | CUDA 12.4.131 toolkit, `-DCMAKE_CUDA_ARCHITECTURES=52-real` |
+| llama.cpp | fork `v1.2.0-dev` (build 1, commit `957aeb2`, branch `nemotron-academia`) at `/root/llama-fork/build-cuda/bin/llama-server` | `dory2` + `last_loop` support; stock `/opt/llama` b12845 rejects `dory2`; guest CUDA toolchain is the retained CUDA 12.4.131 / sm_52 setup |
 
 ## Model and server
 
 | | |
 |---|---|
-| file | `/mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf` (~2.05 GiB; 2,198,473,312 bytes) on the models disk |
-| sha256 | `fa579126cc58b327ed9822377c93ce1c388e7f79053fcb14272b700355f73708` |
-| source | `peculiar-ragdoll/Sharp-MiniCPM5-2B-GGUF` |
-| architecture | `llama`; MiniCPM5 2B; source file `Sharp-MiniCPM5-2B-Q6_K_XL.gguf` |
-| KV shape | attention KV; **q8_0** at `-c 65536` |
-| native ctx | 131072; served at `-c 65536` |
-| quantization | Q6_K_XL |
-
-**Historical Q5 measurement** on the GTX 970 (CUDA, `-ngl 99 -p 512 -n 128 -r 3`): pp512 **618.20 tok/s**,
-tg128 **42.12 tok/s**. The previous Qwen3.5-4B IQ3_XXS at the same settings measured
-304.72 / 25.00 tok/s, so MiniCPM5-2B is ~2.0× prefill and ~1.7× decode — mostly the
-2 B vs 4 B parameter count, not a like-for-like quality comparison.
+| file | `/mnt/models/Dory2.0-4B-last_loop.gguf` (~2.36 GiB; 2,535,025,888 bytes) on the models disk |
+| sha256 | `232b1e71be6fa361f1d4b17df7481e83891a90491da8f48021e11407ef9c6f44` |
+| source | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`BF16-SB-Q3_K_XL`), saved with corrected `last_loop` KV metadata |
+| architecture | `dory2`; 4B-class looped model; GGUF `block_count 52`, `num_loops 3`, native `context_length 262144` |
+| KV mode | `dory2.recurrent_kv_cache_mode=last_loop`: attention KV shared across repeated loops; GDP/convolution recurrent state remains per-loop |
+| quantization | BF16-SB-Q3_K_XL; K/V `q8_0` at `-c 65536` |
 
 Live unit (`/etc/systemd/system/llama-server.service`, enabled):
 
 ```ini
-ExecStart=/opt/llama/bin/llama-server \
-  -m /mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf \
+[Unit]
+Description=llama.cpp server (Dory2.0-4B BF16-SB-Q3_K_XL last_loop, GTX 970)
+After=network.target
+[Service]
+Environment=LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin
+Type=simple
+ExecStart=/root/llama-fork/build-cuda/bin/llama-server \
+  -m /mnt/models/Dory2.0-4B-last_loop.gguf \
   --host 0.0.0.0 --port 8080 \
   -ngl 99 -np 1 -c 65536 -t 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on \
@@ -123,10 +114,22 @@ ExecStart=/opt/llama/bin/llama-server \
   --presence-penalty 0.10 \
   --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 \
   --dry-penalty-last-n 256
+Restart=on-failure
+RestartSec=3
 ```
 
 Hard rules embedded in that configuration:
 
+- **Use the fork binary for `dory2`.** Stock `/opt/llama/bin/llama-server` fails with
+  `unknown model architecture: 'dory2'`; `/root/llama-fork/build-cuda/bin/llama-server`
+  supplies the architecture. Keep `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin` so its
+  matching shared libraries load.
+- **`last_loop` metadata must be structurally correct; the GGUF needs to be rebuilt.**
+  To change `per_loop`→`last_loop`, rebuild/re-package the GGUF with correct metadata
+  length and alignment (or use the corrected aligned file with the recorded sha256). A naive in-place
+  string edit grows the GGUF by one byte and misaligns tensor data, making the server emit
+  reserved token 38 (`<SPECIAL_38>`) instead of text. The working file preserves the original
+  tensor data at offset 7,931,872.
 - **All 99 layers on GPU; no CPU offload.** The x4 PCIe link would cost far more
   than the GTX 970's slow 512 MB tail.
 - **No `-nkvo`.** In this build `offload_kqv` means "KQV ops (including the KV
@@ -143,10 +146,13 @@ Hard rules embedded in that configuration:
 
 ## Context and performance
 
-**Currently served Q6 at `-c 65536`.** Guest `nvidia-smi` showed **3533 / 4096
-MiB** used after loading; served `n_ctx=65536`; native model context is 131072.
-Little-coder reads live `/props`, falling back to its configured `contextWindow`
-(65536). Current model is Q6, **not** the Q5 measurements historicalized below.
+**Currently served: Dory2.0-4B `last_loop` at `-c 65536`.** Guest `nvidia-smi` showed
+**3,443 / 4,096 MiB** used after load; served `n_ctx=65536`; native model context is 262,144.
+Little-coder reads live `/props`, falling back to its configured `contextWindow` (65536).
+Verified through host adapter `:8081`: normal chat completion (`OK`), a native
+`save_memory` tool call, and `little-coder --list-models`. Observed decode is ~14–15 tok/s
+with q8_0 KV; no full Dory benchmark set has been recorded yet. The Q5 measurements below
+are **historical MiniCPM5-2B** data, not Dory.
 
 ### Context and performance — historical Q5 measurements
 
@@ -177,6 +183,21 @@ Host RAM while running: QEMU RSS ~2.7 GiB (its whole allocation is backed);
 guest llama-server RSS ~1.0 GiB steady, **VmHWM 2 187 412 kB (≈ 2.09 GiB) peak
 during prompt processing** (not just model load); guest page cache ~1.6 GiB is
 the mmap'd GGUF. No swap. That peak is what made the 2560 MiB guest OOM.
+
+## Change log — 2026-12-26: Sharp-MiniCPM5-2B → Dory2.0-4B (`last_loop` KV)
+
+The GTX 970 guest and host client configuration moved permanently to Dory2.0-4B, a looped
+model running with `last_loop` attention KV. MiniCPM5-2B is retired.
+
+| area | change |
+|---|---|
+| guest `/mnt/models` | `Sharp-MiniCPM5-2B-Q6_K_XL.gguf` (2,198,473,312 B) deleted; only `Dory2.0-4B-last_loop.gguf` (2,535,025,888 B) remains |
+| GGUF fix | source `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf` declared `per_loop`; a corrected aligned copy sets `last_loop` (string length 8→9, metadata shifted, original tensor data preserved at offset 7,931,872). **Changing this metadata requires rebuilding/re-packing the GGUF with aligned offsets; do not hand-edit it in place.** The malformed naive 1-byte edit emitted token 38 and was discarded |
+| guest unit | `ExecStart` → `/root/llama-fork/build-cuda/bin/llama-server`, `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin`, `-m /mnt/models/Dory2.0-4B-last_loop.gguf`; stock `/opt/llama` cannot load `dory2`. MiniCPM unit backups deleted |
+| host little-coder | `~/.config/little-coder/models.json`: default `llamacpp/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf`, `contextWindow=65536`, `maxTokens=4096`, `recurrent_kv_cache_mode=last_loop`; MiniCPM entry removed. `~/.pi/agent/settings.json` defaults to Dory |
+| `opencode-mem` | provider `dory-vm`, model `/mnt/models/Dory2.0-4B-last_loop.gguf`, API `http://127.0.0.1:8081/v1`, `memoryExtraParams` sets `enable_thinking:false` and `max_tokens:1024`; stale MiniCPM references removed |
+| host routing | `plugins/polystrata/index.ts` obsolete `minicpm` provider constant/function/branches removed |
+| verified | guest and host `:8081` chat returned real content (`OK`), native tool call succeeded, `llama-server` active/healthy, `little-coder --list-models` showed Dory at 65.5K |
 
 ## Change log — 2026-12-02 (evening): why "simple" questions took minutes
 
@@ -353,14 +374,14 @@ Keeping them separate means restarting the adapter does not kill the VM.
 | `GET /_adapter/start` | force bind + boot + warm |
 | `GET /_adapter/release` | guest `systemctl poweroff`, then stop `llama-vm.service` |
 
-`LLAMA_ADAPTER_IDLE_S=300` (in the adapter unit) releases the VM after 5 min
-without real traffic. The first completion after boot pays ~2.6 s of CUDA setup;
-the adapter absorbs that with a throwaway request.
+`LLAMA_ADAPTER_IDLE_S=3600` (in the adapter unit) releases the VM after 1 h without
+real traffic. Current status is `vm_running: true`, `guest_healthy: true`; Dory chat
+goes through `:8081` and the adapter warm-up uses `enable_thinking:false`.
 
-Measured lifecycle: cold start with GPU unbound and VM off **~9.7–12.8 s**;
-explicit release **~2.6 s**; warm completion **~0.6 s**; SSE stream terminates
-correctly. Transport is not the bottleneck: direct health RTT ~0.2–0.8 ms,
-SSH tunnel ~0.9–1.2 ms, TTFT ~124–147 ms, ~40 ms per decoded token.
+Historical MiniCPM lifecycle measurements (same adapter): cold start with GPU unbound
+and VM off **~9.7–12.8 s**; explicit release **~2.6 s**; warm completion **~0.6 s**;
+SSE stream terminates correctly. Dory cold/warm timings have not been separately
+benchmarked.
 
 ## GPU binding / privileges
 
@@ -389,12 +410,13 @@ were removed.
   running process, service, or active reference remained.
 - **Goose removed:** `~/.local/bin/goose`; `~/.config/goose`; `~/.local/share/goose`;
   `~/.local/state/goose`. No active OpenCode reference or process remained.
-- **Little-coder registered model:** `llamacpp/Sharp-MiniCPM5-2B-Q6_K_XL.gguf`;
+- **Little-coder registered model:** `llamacpp/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf`;
   `~/.config/little-coder/models.json`, `baseUrl=http://127.0.0.1:8081/v1`,
-  `modelID`/id `Sharp-MiniCPM5-2B-Q6_K_XL.gguf`, `contextWindow=65536`,
-  `maxTokens=4096`, text in/out, `reasoning=false`, zero local cost.
+  `id` `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf`, `contextWindow=65536`,
+  `maxTokens=4096`, text in/out, `reasoning=false`, `recurrent_kv_cache_mode=last_loop`,
+  zero local cost.
 - **Pi persisted selection:** `~/.pi/agent/settings.json`,
-  `defaultProvider=llamacpp`, `defaultModel=Sharp-MiniCPM5-2B-Q6_K_XL.gguf`.
+  `defaultProvider=llamacpp`, `defaultModel` `NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf`.
 - **System prompt source:** little-coder `AGENTS.md`, passed as `--system-prompt`;
   **verbatim current effective prompt appended at the end**. The launcher adds
   `Current working directory`. `--no-context-files` prevents project
@@ -425,23 +447,20 @@ were removed.
 
 ## OpenCode integration
 
-OpenCode itself is **no longer wired to this MiniCPM/VM model** on 2026-12-09.
+OpenCode's interactive session is not wired directly to the GTX 970 guest model.
+**opencode-mem** is the active consumer: provider `dory-vm`, protocol `openai-chat`,
+`apiUrl`/`memoryApiUrl` `http://127.0.0.1:8081/v1`, `memoryModel`
+`/mnt/models/Dory2.0-4B-last_loop.gguf`, `memoryApiKey: "local-vm-no-auth"`, and
+`memoryExtraParams: {"chat_template_kwargs":{"enable_thinking":false},"max_tokens":1024}`.
+The `mem-gatekeeper.service` on `127.0.0.1:8092` is installed/enabled; the live
+`opencode-mem.jsonc` currently points directly at `:8081`, so the gate is bypassed
+until its two URL keys are pointed at `:8092`.
 
-- `providers.minicpm` was removed from `~/.config/opencode/opencode.json`.
-  Formerly it registered `minicpm/sharp-minicpm5-2b-q5_k_xl`, Q5_K_XL, 64K
-  context, adapter :8081. Formerly stale Q4/Q5 MiniCPM references are outdated.
-- `agents/secondary.md`, which pointed to `minicpm/...`, was retired.
-- `opencode reload` succeeded. Fresh `opencode models` has **no `minicpm`**;
-  `opencode debug agents` has **no `secondary` / `minicpm`**. Remaining providers:
-  `openrouter`, `strata`, `llamacpp`; their models are unrelated to this VM.
-- PolyStrata may contain inert provider-name checks/comments for `minicpm`, but
-  there is no active `minicpm` provider or agent to match. It was not rewritten
-  merely to erase historical provider names.
-- Timestamped backups for this removal were placed beside originals with
-  `.bak-remove-minicpm-...`; old Q5 references inside older change logs are
-  history, not active configuration.
-- This does not remove the independently configured **little-coder** `llamacpp`
-  model on `:8081`.
+Legacy MiniCPM entries remain removed: `providers.minicpm` and `agents/secondary.md`
+were retired earlier, and `opencode models` / `opencode debug agents` showed no `minicpm`
+or `secondary`. Old timestamps backups and entries in historical change logs are not
+active configuration. PolyStrata's obsolete `minicpm` provider branches were removed on
+2026-12-26.
 
 ---
 
@@ -453,10 +472,9 @@ curl -s http://127.0.0.1:8081/_adapter/status
 curl -s http://127.0.0.1:8081/_adapter/start
 curl -s http://127.0.0.1:8081/_adapter/release
 
-# direct completion (thinking off is injected by the OpenCode provider;
-# add it explicitly for raw curl because this is a reasoning model)
+# direct completion (thinking off and output capped for the single-slot server)
 curl http://127.0.0.1:8081/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}'
+  -d '{"model":"/mnt/models/Dory2.0-4B-last_loop.gguf","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":128}'
 
 # logs
 journalctl --user -u llama-adapter.service --no-pager
@@ -464,7 +482,7 @@ journalctl --user -u llama-vm.service --no-pager
 journalctl --user -u llama-server.service --no-pager   # inside guest via ssh -p 2222
 
 # one-off little-coder run
-little-coder --model llamacpp/Sharp-MiniCPM5-2B-Q6_K_XL.gguf -p "..."
+little-coder --model llamacpp/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf -p "..."
 
 # service control
 systemctl --user restart llama-adapter.service   # VM survives
@@ -485,6 +503,11 @@ systemctl --user restart llama-vm.service        # cold reboot of the guest
   no compiler. Details are in `~/hwbench/vms/README-headless-llama.md`.
 - Do not use `pkill -f` from an agent shell — the pattern can match the caller's
   own command line. Track PIDs instead.
+- **Dory2.0-4B runtime:** the guest unit must run `/root/llama-fork/build-cuda/bin/llama-server`
+  with `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin`; `/opt/llama` cannot load `dory2`.
+  **The GGUF needs to be rebuilt** to change metadata safely — do not hand-edit GGUF metadata
+  strings in place; use a rebuilt/re-packed aligned `last_loop` GGUF with the recorded sha256.
+  A shifted GGUF emits token 38 instead of text.
 - `/dev/nbd0` was wedged in earlier work; use fresh indices if attaching images.
 - TypeScript validation: `tsc` is not installed and `node --check` does not strip
   TS types; plugin changes were validated by `opencode reload` and the live
@@ -522,7 +545,7 @@ the full test matrix are in `~/hwbench/nvdriver/RESULTS.md` and
 
 ## Appendix — little-coder system prompt reference
 
-The full verbatim system prompt for little-coder (v1.20.0, model `Sharp-MiniCPM5-2B-Q6_K_XL.gguf`) is captured in **`llmsetup-agent-prompts.md` → Part 3**. That file is the single source of truth for external agent prompts; this document only retains the pointer.
+The full verbatim system prompt for little-coder (v1.20.0; captured while `Sharp-MiniCPM5-2B-Q6_K_XL.gguf` was the model) is captured in **`llmsetup-agent-prompts.md` → Part 3**. That file is the single source of truth for external agent prompts; the prompt is independent of the current Dory model, and this document only retains the pointer.
 
 Key little-coder rules relevant to this appliance:
 

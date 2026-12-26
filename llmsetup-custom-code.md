@@ -5128,10 +5128,13 @@ than kept as a stale live path.
 
 ## 11. Memory-extraction gatekeeper (added 2026-12-25)
 
-opencode-mem idle auto-capture is routed through a local gate so that memory extraction never
+opencode-mem idle auto-capture was routed through a local gate so that memory extraction never
 runs against the live strata engine (a cold full prefill on the primary agent) and runs on the
-MiniCPM VM only when strata is down. Gate = stdlib-only proxy + user unit; the strata launch
-scripts evict the QEMU guests before starting the engine.
+GTX 970 VM only when strata is down. After the 2026-12-26 migration the VM runs Dory2.0-4B, not
+MiniCPM. Live `opencode-mem.jsonc` currently points directly at `http://127.0.0.1:8081/v1`, so
+`:8092` is installed/enabled but bypassed; point both URL fields at `:8092` to use it. Gate =
+stdlib-only proxy + user unit; the strata launch scripts evict the QEMU guests before starting
+the engine.
 
 | File | Role | Live path |
 |---|---|---|
@@ -5151,7 +5154,7 @@ http://127.0.0.1:8092/v1). The gate answers instead of the extraction model:
   - Strata is up (:8085 /health answers 200)  -> 503 "deferred: strata running".
     opencode-mem records a failed attempt and keeps the prompt uncaptured, so
     the queue drains on a later idle. Nothing hits the 32 GiB engine.
-  - Strata is down -> boot llama-adapter.service (MiniCPM5-2B, :8081) and
+  - Strata is down -> boot llama-adapter.service (Dory2.0-4B, :8081) and
     proxy the request to it, until :8081 answers (503 "booting" while not).
 
 Env overrides: STRATA_HEALTH_URL, UPSTREAM_URL, PORT, ADAPTER_UNIT, TTL_MS.
@@ -5302,8 +5305,9 @@ case "${1:-start}" in
 
 Restore notes: `chmod 755 ~/.local/bin/mem-gatekeeper.py`, `systemctl --user daemon-reload &&
 systemctl --user enable --now mem-gatekeeper.service`, and point opencode-mem's `memoryApiUrl`
-and `memoryProviders.minicpm-vm.apiUrl` at `http://127.0.0.1:8092/v1`
-(see `llmsetup-current.md` §4.10.4).
+and `memoryProviders.dory-vm.apiUrl` at `http://127.0.0.1:8092/v1`
+(see `llmsetup-current.md` §4.10.5). The live config currently points both at `:8081`, so the
+gate is bypassed until those two keys are changed.
 
 ## 12. Engine systemd scope wrapper (added 2026-12-25)
 

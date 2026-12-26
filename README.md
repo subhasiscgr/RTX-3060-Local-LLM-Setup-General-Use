@@ -38,8 +38,8 @@ The files do not all carry the same weight. When they disagree, use this order:
 | Artifact/quality details for the 27B test model | [`qwen27b.md`](qwen27b.md) |
 | Local LLM on budget Apple Silicon (M4, 16 GB unified) | [`mac_bench.md`](mac_bench.md) |
 | Security review of autonomous AI agents | [`agent_security_risks_general.md`](agent_security_risks_general.md) |
-| The GTX 970 VM appliance | [`minicpm.md`](minicpm.md) |
-| Small-model failure analysis (MiniCPM5-2B selection evidence) | [`small_model_failure.md`](small_model_failure.md) |
+| The GTX 970 VM appliance (Dory2.0-4B `last_loop` KV; formerly Sharp-MiniCPM5-2B) | [`minicpm.md`](minicpm.md) |
+| Historical small-model failure analysis (MiniCPM5-2B selection evidence, retired) | [`small_model_failure.md`](small_model_failure.md) |
 | The 2026-11-16 freeze and boot-loader incident | [`nvunlock_freeze.md`](nvunlock_freeze.md) |
 | Meaning of Unsloth Dynamic / GGUF quant names | [`unsloth.md`](unsloth.md) |
 
@@ -168,26 +168,33 @@ regression — see `mac_bench.md`); status; Ternary Bonsai 2.5 observation.
 **Use it when:** evaluating that artifact or reproducing its quality test, or checking why
 its PC speeds must not be extrapolated to a 16 GB Mac.
 
-### 8. `minicpm.md` — GTX 970 VFIO VM appliance (Sharp-MiniCPM5-2B)
+### 8. `minicpm.md` — GTX 970 VFIO VM appliance (Dory2.0-4B; formerly Sharp-MiniCPM5-2B)
 
-**Purpose / utility:** documents the small appliance that replaced the earlier
-`qwen3.5-4b` guest: one Sharp-MiniCPM5-2B model behind a host-side adapter. No drafting,
-vision or web UI. Current served model: `Sharp-MiniCPM5-2B-Q6_K_XL.gguf` at `-c 65536`, q8 KV.
+**Purpose / utility:** documents the GTX 970 appliance after the 2026-12-26 retirement of
+Sharp-MiniCPM5-2B: one looped **Dory2.0-4B `BF16-SB-Q3_K_XL`** model behind the host adapter.
+No drafting, vision or web UI. Serving `/mnt/models/Dory2.0-4B-last_loop.gguf` (`dory2`,
+3 loops, `recurrent_kv_cache_mode=last_loop`) with the fork
+`/root/llama-fork/build-cuda/bin/llama-server` at `-c 65536`, q8 KV; stock `/opt/llama`
+cannot load `dory2`. Changing the GGUF's KV cache mode requires rebuilding/re-packing the GGUF
+with correct alignment — do not hand-edit its metadata in place. The filename is retained for continuity.
 
 **Contents:** why the GTX 970 needs a VM (open kernel modules reject GM204; legacy driver
 would disturb the host; nouveau has no reclocking); architecture diagram; hardware/IOMMU
-allocation; model and server; context/performance; GPU binding and privileges;
-little-coder agent integration (not OpenCode); quick reference commands; gotchas and maintenance;
-Appendix on nvdriver possibly removing the VM need; Appendix with little-coder system prompt pointer.
+allocation; model and server; current Dory context/performance plus historical Q5 rows;
+GPU binding and privileges; little-coder/opencode-mem integration (not OpenCode's main
+session); quick reference commands; gotchas and maintenance; Appendix on nvdriver possibly
+removing the VM need; Appendix with little-coder system prompt pointer.
 
-**Use it when:** maintaining or restoring the MiniCPM5-2B guest, or revisiting the VFIO binding steps.
+**Use it when:** maintaining or restoring the Dory2.0-4B guest, or revisiting the VFIO binding steps.
 
-### 9. `small_model_failure.md` — MiniCPM5-2B selection evidence
+### 9. `small_model_failure.md` — historical MiniCPM5-2B selection evidence (retired)
 
-**Purpose / utility:** empirical comparison of small local models (<8B) on little-coder, showing
-why MiniCPM5-2B was chosen as the final model. Documents cross-model failure patterns and
-session-by-session tool-call behavior for LFM2-distill, LFM2.5-8B, Gemma-4-E4B, Spark-X2.5-4B,
-Ling-3.0-tiny, and MiniCPM5-2B.
+**Purpose / utility:** empirical comparison of small local models (<8B) on little-coder that
+led to the **former** Sharp-MiniCPM5-2B selection. MiniCPM5-2B was retired on 2026-12-26 and
+replaced in the GTX 970 VM by Dory2.0-4B with `last_loop` KV; current configuration is in
+`llmsetup-current.md` §4.10.3 and `minicpm.md`. This file is historical Dec 2026 evidence.
+It documents cross-model failure patterns and session-by-session tool-call behavior for
+LFM2-distill, LFM2.5-8B, Gemma-4-E4B, Spark-X2.5-4B, Ling-3.0-tiny, and MiniCPM5-2B.
 
 **Contents:** 12 cross-model failure patterns; per-model failure modes with session IDs;
 session evidence comparison table (7 sessions, Dec 8, 2026); key differentiators for
@@ -195,8 +202,8 @@ MiniCPM5-2B (native tool calling, OS-appropriate package manager, pkexec policy
 internalization, no capability denial, honest failure reporting, no hallucinated results);
 caveat: MiniCPM5-2B cannot drive interactive CLI menus (yay cleanBuild prompt).
 
-**Use it when:** understanding why this model was selected, or evaluating small-model
-agentic capability on similar hardware.
+**Use it when:** understanding the historical small-model evaluation, or evaluating
+small-model agentic capability on similar hardware.
 
 ### 10. `nvunlock_freeze.md` — Incident report (2026-11-16)
 

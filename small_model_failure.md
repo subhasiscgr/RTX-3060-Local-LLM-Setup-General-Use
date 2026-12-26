@@ -1,5 +1,7 @@
 # Observed failure modes of small local models
 
+> **Status (2026-12-26): historical evidence.** Sharp-MiniCPM5-2B is retired and removed from the GTX 970 VM; it was replaced by Dory2.0-4B `BF16-SB-Q3_K_XL` with corrected `last_loop` KV (`dory2`, fork llama.cpp). The measurements and comparisons below are the Dec 2026 small-model evaluation that led to the former MiniCPM5-2B selection; "current" wording describes the selection at report time, not the current service. Current appliance/config status: `llmsetup-current.md` §4.10.3 and `minicpm.md`.
+
 **Scope.** These are empirical observations from testing little-coder on this machine, not general rankings. Most tests used one little-coder turn/run with its normal system prompt and tools, the local llama.cpp server at `http://127.0.0.1:8081`, a single inference slot, and a 4 GiB NVIDIA GTX 970. The recurring checks were:
 
 - **Web/tool check:** `websearch` for `latest llama.cpp release`, then return the top result's title and URL from returned evidence.
@@ -201,7 +203,7 @@ No failure modes are claimed for models merely found on disk. Current verified i
 - `LFM2-8B-A1B-Instruct-Quantum-IQ1C-Qwen3.6-35B-A3B-DISTILL2.i1-IQ3_XXS.gguf` — tested; not present in current inventory recheck
 - `gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf` and `gemma-4-E4B-it-qat-UD-Q2_K_XL_Mobile.gguf` — tested; byte-identical host copies
 
-These copies may have been removed only from test-VM `/mnt/models`, not necessarily from the user's Downloads folder. Presence on disk does not imply presence on VM or evaluation. **Currently served (at report last update):** `Sharp-MiniCPM5-2B-Q6_K_XL.gguf`.
+These copies may have been removed only from test-VM `/mnt/models`, not necessarily from the user's Downloads folder. Presence on disk does not imply presence on VM or evaluation. **Served when this report was written:** `Sharp-MiniCPM5-2B-Q6_K_XL.gguf`. **After the 2026-12-26 retirement:** the guest serves `/mnt/models/Dory2.0-4B-last_loop.gguf` and the MiniCPM GGUF was deleted from guest `/mnt/models`.
 
 ---
 
@@ -247,4 +249,4 @@ The following little-coder sessions were inspected to verify whether chat logs b
 
 ## Bottom line
 
-The failures observed are mostly not failures to produce tokens; they are failures of **tool selection, argument construction, faithful result use, instruction fidelity, loop control, and verification**. A model can produce `OK`, support native calls, or find web evidence while still failing exact-path writing, accurate synthesis, hardware checks, or multi-step reliability. **Current default:** `llamacpp/Sharp-MiniCPM5-2B-Q6_K_XL.gguf`; best practice for every model here is independent mechanical verification.
+The failures observed are mostly not failures to produce tokens; they are failures of **tool selection, argument construction, faithful result use, instruction fidelity, loop control, and verification**. A model can produce `OK`, support native calls, or find web evidence while still failing exact-path writing, accurate synthesis, hardware checks, or multi-step reliability. **Selection at report time:** `llamacpp/Sharp-MiniCPM5-2B-Q6_K_XL.gguf` (retired 2026-12-26). **Current default:** `llamacpp/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-SB-Q3_K_XL.gguf` with `last_loop` KV; best practice for every model here is independent mechanical verification.

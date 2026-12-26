@@ -87,7 +87,7 @@ file for a task.
 | Tag | Meaning |
 |---|---|
 | `cachyos` | Reference host OS (i5-11400, 46–48 GB RAM, RTX 3060 12 GB, `/mnt/llm`). |
-| `gtx970-vm` | GTX 970 VFIO guest with Sharp-MiniCPM5-2B. |
+| `gtx970-vm` | GTX 970 VFIO guest with Dory2.0-4B `last_loop` KV (formerly Sharp-MiniCPM5-2B). |
 | `apple-silicon` | Apple M4 base, 16 GB unified memory (`Mac16,10`) — the budget-Mac reference host. |
 
 ---
@@ -107,8 +107,8 @@ file for a task.
 | `qwen27b.md` | measurement, implementation-snapshot | model, quantization, gpu, metal, inference-engine | explain, tune | not-installed, experiment, historical |
 | `mac_bench.md` | measurement, decision-record | inference-engine, dense, moe, model, quantization, metal, mlx, splash, gpu, memory | tune, explain, troubleshoot, configure | current, experiment, supersedes |
 | `agent_security_risks_general.md` | measurement, decision-record | agents, memory, plugin, mcp, privilege-escalation, client | explain, troubleshoot, configure, rebuild | current |
-| `minicpm.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current |
-| `small_model_failure.md` | measurement, decision-record, appendix | dense, model, agents, inference-engine | explain, tune, troubleshoot | current |
+| `minicpm.md` | implementation-snapshot, quick-reference | dense, model, vm, gpu, client, privilege-escalation | operate, configure, troubleshoot | current, historical |
+| `small_model_failure.md` | measurement, decision-record, appendix | dense, model, agents, inference-engine | explain, tune, troubleshoot | historical |
 | `nvunlock_freeze.md` | incident-report, measurement | boot, gpu, system-optimization, inference-engine, model | troubleshoot, explain | historical, warning |
 | `unsloth.md` | glossary, appendix, derived | quantization, model | explain | current |
 
@@ -129,7 +129,7 @@ file for a task.
   `qwen27b.md` Apple Silicon brief for the 27B artifact specifically.
 - **`boot` / `warning` / `troubleshoot`** → `nvunlock_freeze.md`, and §7 of
   `llmsetup-current.md`.
-- **`vm` / `gtx970-vm`** → `minicpm.md`.
+- **`vm` / `gtx970-vm`** → `minicpm.md` (Dory2.0-4B `last_loop`; MiniCPM5-2B retired).
 - **`not-installed` / `experiment`** → `qwen27b.md`; also the removed models/artifacts in
   `prefill.md` and `llmsetup-custom-code.md` §10.
 - **`agents` / `memory` / `privilege-escalation` / `security`** → `agent_security_risks_general.md` (4-tier threat model, memory poisoning evidence, defensive architecture).

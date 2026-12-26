@@ -63,10 +63,12 @@ A single-user, offline-first general-purpose agentic workstation, not programmin
     the polystrata binary and `:8080` server are retained, but both models and their
     OpenCode provider entries were removed on 2026-11-30, so this engine is currently unused.
     **Qwen3.6-35B-A3B is superseded by Qwen4-35B-A3B** (weights Dec 2026), which runs on the
-    **Magnitude** or **Strata** inference engine; that path is **untested here**. Only Strata is
-    documented to support *looped inference* (recurrent depth), and only for Unsloth **UD** quants
-    — not IQ quants; other looped adapters exist only for MLX or vLLM (unquantized). Details in
-    Appendix E;
+    **Magnitude** or **Strata** inference engine; that path is **untested here**. Among
+    Qwen4-capable engines, Strata documents *looped inference* (recurrent depth), and only for
+    Unsloth **UD** quants — not IQ quants; other Qwen4 looped adapters exist only for MLX or
+    vLLM (unquantized). Separately, **looped inference is no longer merely theoretical here:**
+    the GTX 970 VFIO guest runs **Dory2.0-4B** (`dory2`, `num_loops=3`,
+    `recurrent_kv_cache_mode=last_loop`) in a fork `llama.cpp` build. Details in Appendix E;
   - a small 12b **dense llama.cpp engine** that does smaller agentic tasks;
 - **A coding/agent client (OpenCode V2)** treats all three generation engines as ordinary
   OpenAI-compatible providers, and can also switch to a cloud model. Model selection is the only user
@@ -855,15 +857,18 @@ when the wrapper is bypassed or the process is killed.
   ```jsonc
   {
     "memoryProviders": {
-      "minicpm-vm": { "protocol": "openai-chat",
-                      "apiUrl": "http://127.0.0.1:8081/v1",
-                      "model": "/mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf" }
+      "dory-vm": { "protocol": "openai-chat",
+                   "apiUrl": "http://127.0.0.1:8081/v1",
+                   "model": "/mnt/models/Dory2.0-4B-last_loop.gguf" }
     },
-    "memoryProvider": "minicpm-vm",
-    "memoryModel": "/mnt/models/Sharp-MiniCPM5-2B-Q6_K_XL.gguf",
+    "memoryProvider": "dory-vm",
+    "memoryModel": "/mnt/models/Dory2.0-4B-last_loop.gguf",
     "memoryApiUrl": "http://127.0.0.1:8081/v1",
     "memoryApiKey": "local-vm-no-auth",
-    "memoryExtraParams": { "chat_template_kwargs": { "enable_thinking": false } },
+    "memoryExtraParams": {
+      "chat_template_kwargs": { "enable_thinking": false },
+      "max_tokens": 1024
+    },
     "autoCaptureProviderOrder": "external-first",
     "autoCaptureIterationTimeout": 180000,
     "opencodeProvider": "",
@@ -881,11 +886,15 @@ when the wrapper is bypassed or the process is killed.
   `tool_choice: "required"`: `type` (≤64 B), `summary` (≤8 KB), ≤8 tags, temperature 0.3, input
   capped at 131,072 bytes. It also needs long instruction-following (11 rules), output in the
   conversation's language, and no thinking — a reasoning channel burns the step budget and can
-  make the model reject a required tool choice.
-- **Measured cost on a 2.5B `Q6_K`:** thinking off → ~21 s and 600 completion tokens for a
-  valid call; thinking on (template default) → ~40 s and 1,306 tokens. The switch is
-  `memoryExtraParams`, which is forwarded verbatim apart from `model`, `messages`, `tools`,
-  `tool_choice`, `temperature` and a few structural keys.
+  make the model reject a required tool choice. Dory2.0-4B was checked with Dory's
+  `enable_thinking:false`, normal chat completion and a native `save_memory` tool call with
+  valid arguments; the stock memory path remains the endpoint above.
+- **Bound the completion (`max_tokens`) on a single-slot server.** opencode-mem omits
+  `max_tokens` (llama-server default `-1`). With `-np 1`, a slow or orphaned capture can keep
+  generating after the client stops waiting and hold the only slot; later captures then queue
+  behind it. `memoryExtraParams.max_tokens: 1024` bounds this, at the cost that an
+  exceptionally long summary must be truncated. This was observed during Dory bring-up: a
+  wedged capture had to be cleared by restarting the guest server.
 - **The API key cannot be empty** even for a local server (the config validator rejects empty
   and placeholder values). A literal such as `local-vm-no-auth` is fine; llama.cpp ignores the
   header.
@@ -898,14 +907,20 @@ when the wrapper is bypassed or the process is killed.
 - **Known gaps.** Four auxiliary profile calls (dedup, conflict, learning paths, description
   evolution) use a bare `fetch` to `memoryApiUrl + /chat/completions` with
   `response_format: {"type":"json_object"}` and **no** `chat_template_kwargs`, so thinking is
-  on there — roughly 2× latency on judge-sized prompts. And on a `-np 1` server every capture
-  queues behind the user's turn and behind other captures.
+  on there — slower on judge-sized prompts. And on a `-np 1` server every capture queues behind
+  the user's turn and behind other captures.
+- **History.** MiniCPM5-2B `Q6_K_XL` was the memory model until 2026-12-26, when it was retired
+  and its GGUF and MiniCPM unit backups were removed. Its old timing (21 s / 600 tokens
+  thinking off, 40 s / 1,306 tokens thinking on) is kept only as historical comparison.
 
 #### 4.10.4 On-demand VM endpoint for the memory model
 
-- A 2.5B model is small enough to keep off the main GPU budget: run it in a headless QEMU
-  guest with a dedicated passthrough GPU (`vfio-pci`, separate from the inference GPU), and
-  put a host adapter in front so the client sees a plain OpenAI endpoint.
+- A 4B-class looped model is small enough to keep off the main GPU budget: run it in a headless
+  QEMU guest with a dedicated passthrough GPU (`vfio-pci`, separate from the inference GPU),
+  and put a host adapter in front so the client sees a plain OpenAI endpoint. The current guest
+  model is **Dory2.0-4B `BF16-SB-Q3_K_XL` with `last_loop` KV** — a `dory2` architecture with
+  `num_loops=3` and attention KV shared across repeated loops; it uses ~3.4 GiB of the 4 GiB
+  GTX 970 at `-c 65536`.
 - **Adapter contract** (`llama-adapter.py`, user unit `llama-adapter.service`, `127.0.0.1:8081`
   → guest `:8080`): on a request it binds the GPU if needed, boots the VM if it is not running
   (`llama-vm.service`), waits for guest health, warms the model with
@@ -922,22 +937,26 @@ when the wrapper is bypassed or the process is killed.
   binding untouched — confirm `vm_running` is still true afterwards.
 - **Restart the client after any config edit** — the plugin reads the memory config at import,
   so the running host keeps the old values until it reloads.
-- **Small-model fidelity is a real cost.** The same test capture paraphrased the model path it
-  saw in context (`MiniCPM5` → `MiniMCP5`, `Q6_K_XL` → `Q6-K_XL`). Expect imprecise
-  identifiers and numbers; treat stored summaries as leads, not quotes.
+- **Small-model fidelity is a real cost.** Verify stored identifiers and paths rather than
+  quoting memory summaries as exact. The earlier MiniCPM capture paraphrased the model path it
+  saw (`MiniCPM5` → `MiniMCP5`, `Q6_K_XL` → `Q6-K_XL`); Dory checks so far are manual
+  chat/tool-call checks, so treat stored summaries as leads, not quotes.
 
 > **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
 > is being rebuilt and will get its own Markdown file in this directory once it is workable.
 
-#### 4.10.4 Memory-extraction gatekeeper (2026-12-25)
+#### 4.10.5 Memory-extraction gatekeeper (2026-12-25)
 
 - **Why:** idle auto-capture hitting the live strata engine forces a cold full prefill on the
-  primary agent (serial turns, `-np 1`), and extraction on MiniCPM's VM would contend with the
+  primary agent (serial turns, `-np 1`), and extraction on Dory's VM would contend with the
   engine's ~32.5 GiB RSS for the 46 GB of RAM. Capture must therefore DEFER while strata runs,
-  then drain on MiniCPM once strata is down.
+  then drain on Dory once strata is down.
 - **The gate:** stdlib-only proxy `~/.local/bin/mem-gatekeeper.py` (user unit
-  `mem-gatekeeper.service`, `Restart=on-failure`) listens on `127.0.0.1:8092`. opencode-mem's
-  `memoryApiUrl` and `memoryProviders.minicpm-vm.apiUrl` point at `http://127.0.0.1:8092/v1`.
+  `mem-gatekeeper.service`, `Restart=on-failure`) listens on `127.0.0.1:8092`. To route
+  opencode-mem through it, set `memoryApiUrl` and `memoryProviders.dory-vm.apiUrl` to
+  `http://127.0.0.1:8092/v1`. **Current wiring (2026-12-26):** the live
+  `opencode-mem.jsonc` points directly at `http://127.0.0.1:8081/v1`, so the gate service is
+  active but bypassed; wire both keys to `:8092` if deferral while strata runs is wanted.
   - While strata answers 200 on `:8085/health` (3 s TTL cache), the gate returns `503` with
     `{"error":{"type":"server_error","message":"memory extraction deferred: strata running"}}`.
     opencode-mem records a failed attempt and leaves the prompt queued in its SQLite store —
@@ -946,16 +965,20 @@ when the wrapper is bypassed or the process is killed.
     (60 s boot dedupe; exports `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`), then proxies
     `/v1/*` → `http://127.0.0.1:8081/v1`; if the adapter is not answering yet it returns
     `503` "booting". The queue drains on the next idle.
-- **Verified:** deferral confirmed (503 while strata runs); a throwaway test instance with the
-  health URL pointed at a dead port booted `llama-adapter.service`, warmed MiniCPM in ~10 s and
-  proxied a real completion — HTTP 200, ~230 tok/s prompt / ~39 tok/s decode. Test instance
-  removed. End-to-end idle capture through the gate is pending a strata stop (this session runs
-  on strata and must not be interrupted).
-- **Config keys** (`~/.config/opencode/opencode-mem.jsonc`): `memoryApiUrl` +
-  `memoryProviders.minicpm-vm.apiUrl` → `http://127.0.0.1:8092/v1`;
-  `showAutoCaptureToasts: false`; `autoCaptureIdleDelayMs: 60000`.
+- **Verified:** deferral confirmed (503 while strata runs); a throwaway test instance on the
+  earlier MiniCPM setup pointed the health URL at a dead port, booted `llama-adapter.service`,
+  warmed the model in ~10 s and proxied a real completion — HTTP 200, ~230 tok/s prompt /
+  ~39 tok/s decode. Dory on `:8081` has since been checked healthy through the adapter;
+  end-to-end idle capture through the gate still needs a strata stop.
+- **Config keys** (`opencode-mem.jsonc`): when using the gate, `memoryApiUrl` +
+  `memoryProviders.dory-vm.apiUrl` → `http://127.0.0.1:8092/v1`. Keep
+  `showAutoCaptureToasts` and `autoCaptureIdleDelayMs` as configured in the live file; the
+  current direct-wired file keeps toasts enabled.
 - **The gate never toggles the plugin.** The `plugins` array is the enable switch; the gate
   decides WHEN extraction runs. Full stop only via `autoCaptureEnabled: false`.
+
+> **§4.11 is intentionally absent.** The document-processing subsystem that used to occupy it
+> is being rebuilt and will get its own Markdown file in this directory once it is workable.
 
 ### 4.12 MCP wiring
 
@@ -1685,12 +1708,13 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
     returns the GPU and stops the guest. Editing `LLAMA_ADAPTER_IDLE_S` takes effect only after
     `systemctl --user daemon-reload && systemctl --user restart llama-adapter.service`, and a
     restart adopts a running guest instead of rebooting it — confirm `vm_running` stayed true.
-30. **Looped model fits the card.** For any model with `num_loops > 1`, read `block_count`,
-    `num_loops`, `head_count_kv` and `key_length` from the GGUF rather than inferring from the
-    parameter count, then compute `block_count × num_loops × head_count_kv × key_length × 2 ×
-    bytes/value` and confirm weights + KV + overhead fit at the intended context. Nanbeige4.3-3B
-    needs 66 KiB/token at q5_1 (2.06 GiB at 32K) and reaches only ~15,360 tokens on a 4 GB card
-    (Appendix E).
+30. **Looped model KV sizing is cache-mode-dependent.** For any model with `num_loops > 1`, read
+    `block_count`, `num_loops`, `head_count_kv`, `key_length` and the runtime's recurrent-KV
+    cache mode from the GGUF. If it is `last_loop` (Dory2.0-4B), attention KV is shared across
+    loops — served at `-c 65536` it uses ~3,443 MiB on the 4 GB card. For per-loop architectures
+    (e.g. Nanbeige), compute `block_count × num_loops × head_count_kv × key_length × 2 ×
+    bytes/value` and confirm weights + KV + overhead fit; Nanbeige4.3-3B q5_1 needs 66 KiB/token
+    at 32K (2.06 GiB) and reaches only ~15,360 tokens on a 4 GB card (Appendix E).
 
 ---
 
@@ -1700,9 +1724,11 @@ the real trigger point and dialog behaviour on macOS before adopting either appr
   mutual-exclusion explicit, not incidental. qfn has no in-process unload — switching away
   requires stopping its process, and its K/V live in pinned host RAM, not VRAM.
 - **CUDA graph OOM under load** → keep a VRAM reserve.
-- **Looped model on a fixed-VRAM card** → the extra passes duplicate the KV cache, not the
-  weights. Size the cache from `block_count × num_loops` before benchmarking, and never read
-  "3B" as "small-card model": a 512K-native 3B with 44 cached layers needs ~66 KiB/token at
+- **Looped model on a fixed-VRAM card** → if the runtime allocates KV per pass, extra passes
+  duplicate the KV cache, not the weights; size the cache from `block_count × num_loops`
+  before benchmarking. If the model/runtime supports `last_loop` (Dory2.0-4B), attention KV is
+  shared across loops and fits this card at 64K. Never read "3B" as "small-card model" without
+  checking cache mode: a per-loop 512K-native 3B with 44 cached layers needs ~66 KiB/token at
   q5_1 and tops out near 15K tokens on 4 GB (Appendix E).
 - **Wrong token field** → many OpenAI-compatible servers require `max_tokens`.
 - **Reasoning field mismatch** → set the field the server emits (`reasoning_content` vs
@@ -1987,8 +2013,9 @@ Recorded for reference; **do not treat as requirements**.
 | Dense pidfile | `/mnt/llm/llamacpp-gemma12b.pid`, validated against `/proc/<pid>/cmdline` |
 | Embeddings (memory only) | in-process Transformers.js `nomic-embed-text-v1` (768-d) inside `opencode-mem`; no standalone embedding service, and web search removed its old embedding reranker |
 | Memory | `opencode-mem` 3.0.5, `~/.opencode-mem`, UI `127.0.0.1:4747` |
-| Memory LLM channel | dedicated OpenAI-compatible endpoint, not the session: `memoryProvider: "minicpm-vm"` (`openai-chat`, `http://127.0.0.1:8081/v1`), `memoryModel` = the guest GGUF path, `memoryApiKey: "local-vm-no-auth"`, `memoryExtraParams.chat_template_kwargs.enable_thinking: false`, `autoCaptureProviderOrder: "external-first"`, `autoCaptureIterationTimeout: 180000`, and **`opencodeProvider`/`opencodeModel` empty** so every profile path skips the client session |
-| Memory model | Sharp-MiniCPM5-2B `Q6_K_XL` (2.5B, n_ctx 65,536 / train 131,072, vocab 130,560) in the guest; `llama-server -ngl 99 -np 1 -c 65536 -t 2 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --no-mmproj --no-webui`; chat template carries `enable_thinking`, thinking on by default. Measured: 21 s / 600 tokens thinking off, 40 s / 1,306 tokens thinking on |
+| Memory LLM channel | dedicated OpenAI-compatible endpoint, not the session: `memoryProvider: "dory-vm"` (`openai-chat`, `http://127.0.0.1:8081/v1`), `memoryModel: "/mnt/models/Dory2.0-4B-last_loop.gguf"`, `memoryApiKey: "local-vm-no-auth"`, `memoryExtraParams: {"chat_template_kwargs":{"enable_thinking":false},"max_tokens":1024}`, `autoCaptureProviderOrder: "external-first"`, `autoCaptureIterationTimeout: 180000`, and **`opencodeProvider`/`opencodeModel` empty** so every profile path skips the client session. The :8092 extraction gate service is active but the live `memoryApiUrl` is direct `:8081` (see §4.10.5) |
+| Memory model | **Dory2.0-4B** `BF16-SB-Q3_K_XL` with **`last_loop` KV** — guest file `/mnt/models/Dory2.0-4B-last_loop.gguf` (2,535,025,888 B, sha256 `232b1e71…`); architecture `dory2`, metadata `block_count 52`, `num_loops 3`, native ctx 262,144, served `-c 65536`; attention KV shared across loops (`recurrent_kv_cache_mode=last_loop`). GPU load measured **3,443 / 4,096 MiB** at `-np 1`, q8_0 K/V, flash-attn, `-t 2`; observed ~14–15 tok/s decode. `enable_thinking` is supported; memory disables it. **The GGUF needs to be rebuilt/re-packed with correct alignment to change its KV cache-mode metadata; do not hand-edit the tensor layout in place** (a naive 1-byte `per_loop`→`last_loop` edit misaligns tensor data and emits token 38). **Sharp-MiniCPM5-2B retired and deleted 2026-12-26** |
+| Memory VM runtime | llama.cpp fork `v1.2.0-dev` (build 1, commit `957aeb2`, branch `nemotron-academia`): `/root/llama-fork/build-cuda/bin/llama-server`, `LD_LIBRARY_PATH=/root/llama-fork/build-cuda/bin`; flags `--no-mmproj --no-webui --repeat-penalty 1.10 --repeat-last-n 256 --presence-penalty 0.10 --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 256`. Stock `/opt/llama` b12845 cannot load `dory2` |
 | Memory endpoint | host adapter `127.0.0.1:8081` → guest `:8080`; `LLAMA_ADAPTER_IDLE_S=3600`; proxy upstream timeout 300 s; endpoints `/_adapter/status`, `/_adapter/start`, `/_adapter/release` |
 | Memory VM | headless qemu, KVM, 1 vCPU, 2646 MB, vfio `0000:06:00.0`/`.1`, hostfwd `2222->22`, `8080->8080`; cold path (GPU bind + boot + warm) ≤ ~90 s; `llama-vm.service` not enabled — started on demand |
 | Session search | `@nandoblanco/opencode-local-search` 1.2.0 (pinned via `@latest` in `plugins`); `/search` TUI popup + `Ctrl+P` palette entry + Desktop `Search` panel; zero-token read-only SQLite over `~/.local/share/opencode/opencode.db` |
@@ -2242,6 +2269,15 @@ GPU generation, artifact format, quant support, context behaviour and licence be
 
 ## Appendix E — Adapter base precision (LoRA / looped adapters)
 
+> **2026-12-26 — looped inference verified locally (supersedes the blanket infeasibility claim below).**
+> The VFIO GTX 970 guest runs **Dory2.0-4B** (`dory2`, `num_loops=3`) with
+> `dory2.recurrent_kv_cache_mode=last_loop`: repeated attention layers share one physical KV cache
+> layer (`cache_layer` maps them to the same slot), while GDP/convolution recurrent states remain
+> per-loop. Served at `-c 65536` with q8_0 KV in ~3.4 GiB VRAM, it answered chat completions and a
+> native tool call. That disproves the earlier blanket claim that looped models are not feasible yet.
+> It is architecture/runtime-specific: models that still allocate a KV cache per pass keep the
+> multiplier arithmetic below. See `minicpm.md` for the live setup.
+
 Loop and LoRA adapters are deltas trained against a **specific base checkpoint and precision**. Unless an
 adapter was explicitly trained or validated for a quantized base, assume it needs the declared BF16 base
 (or whatever base its card names); a different quant changes the weight space the delta was fitted to.
@@ -2319,20 +2355,30 @@ The penalty is not specific to Nanbeige. Of its 4.2× per-token gap to MiniCPM5-
 width (8 vs 2). A looped model buys depth at the price of the one resource a small card cannot
 spare, and a 512K-native 3B is designed for a GPU far above 4 GB.
 
-As of 2026-12, constant-memory looped inference — a recurrent state carried between passes
-instead of a per-pass KV cache — remains research-stage, and no shipping engine was found that
-avoids the per-pass cache. Treat `num_loops` as a hard multiplier on KV for every looped model
-deployed today, and size the context as
-`(VRAM − weights − overhead) / kv_bytes_per_token` before selecting a model for a fixed-VRAM
-card. The escapes are a smaller window, a lower-bit KV type, CPU-resident KV
-(`--no-kv-offload`, slow), or a larger card; none of them is free.
+**Update 2026-12-26 — looped models are now feasible here.** The earlier statement that
+constant-memory looped inference remained research-stage and that no engine avoided the
+per-pass cache is **overturned by the running Dory2.0-4B deployment**. The `dory2` runtime
+accepts `recurrent_kv_cache_mode=last_loop`, where repeated attention layers share one
+physical KV cache layer and only GDP/convolution recurrent state stays per-loop. Dory2.0-4B at
+`-c 65536` with q8_0 KV fits the 4 GiB GTX 970 (~3.4 GiB VRAM), so the `num_loops` multiplier
+is not universal. For any other looped model, inspect its cache-mode metadata/runtime support
+first; if it allocates per-pass KV (as in the Nanbeige example above), the multiplier and the
+escapes still apply: a smaller window, a lower-bit KV type, CPU-resident KV (`--no-kv-offload`,
+slow), or a larger card.
 
 ### Status of generic internal loop logic in llama.cpp
 
-Support for internal loop logic in llama.cpp currently remains at the discussion state as of
-**b12894** (latest rolling build, 2026-12-01; latest stable release **v1.1.0**, 2026-11-26 — per the
-`ggml-org/llama.cpp` GitHub releases feed, checked 2026-12-01). This is a generic-engine capability;
-it is separate from the architecture-specific native support that makes Inkling 2 Mini's GGUFs usable.
+Mainline llama.cpp had generic internal loop logic at the discussion state as of **b12894**
+(latest rolling build, 2026-12-01; latest stable release **v1.1.0**, 2026-11-26 — per the
+`ggml-org/llama.cpp` GitHub releases feed, checked 2026-12-01); that is a generic-engine
+capability separate from architecture-specific support. On 2026-12-26 the working path here is
+an architecture-specific fork: `/root/llama-fork/build-cuda/bin/llama-server` (`v1.2.0-dev`,
+build 1, commit `957aeb2`, branch `nemotron-academia`) implements `dory2` in
+`src/models/dory2.cpp`, including `num_loops`, loop conditioning, and `per_loop`/`last_loop`
+KV modes. **Changing the GGUF's KV cache mode requires rebuilding/re-packing the GGUF with
+aligned tensor offsets; the GGUF needs to be rebuilt, not string-patched in place** — a naive
+1-byte string edit shifts tensor data and produces garbage token 38. This is not evidence that mainline acquired generic loop logic; treat it as a
+model-specific runtime extension that has been verified locally on Dory2.0-4B.
 
 Practical rule: check the adapter card's base model **and** precision first, and only use a quantized
 base if the adapter explicitly lists that quant as supported. Otherwise plan on the BF16-class base
@@ -2350,14 +2396,17 @@ support it:
   and Unsloth GGUF quants (Q2/Q3/Q6/Q8). It has **no** looped-inference mode.
 - **Strata** — v0.2.26/0.2.27 added Qwen4-35B-A3B with an optional **Loop** (looped transformer /
   recurrent depth, ~2 passes) that re-runs part of the network to trade extra compute for quality.
-  Strata is the **only** engine documented to support looped inference, and only for **Unsloth UD
-  Q4/Q3 packs and Strata `.strata` packs — not IQ quants** (UD-IQ4_XS, UD-IQ3_XXS, …). Loop is off
+  Among Qwen4-capable engines, Strata is the **only** one documented to support looped
+  inference, and only for **Unsloth UD Q4/Q3 packs and Strata `.strata` packs — not IQ quants**
+  (UD-IQ4_XS, UD-IQ3_XXS, …). Loop is off
   by default, and MTP/speculative decoding may not work in looped mode.
 
 **The Qwen4 path is untested on this machine.** No Qwen4 weights are installed, the looped mode has
 not been benchmarked here, and the installed `polystrata` build must be confirmed to support Qwen4
 (Strata 0.2.26+ / PolyStrata poly.10+). Vendor/community claims (roughly +15–20% quality at
-roughly 2× slower decode) are **not verified locally**.
+roughly 2× slower decode) are **not verified locally**. The Dory2.0-4B `last_loop` deployment
+proves looped inference can run on this GTX 970, but does not validate the Qwen4 Strata loop
+path or its quant restrictions.
 
 Other looped-inference adapters exist — e.g. `sliderforthewin/Looped-Qwen4-35B-A3B`,
 `0xBakeer/Loop4-HC-v3.0`, `halofx/Qwen4-35B-A3B-Looping-Adapter` — but they ship **only MLX packs or
