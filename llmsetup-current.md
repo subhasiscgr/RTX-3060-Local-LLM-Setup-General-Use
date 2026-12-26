@@ -2094,6 +2094,16 @@ opencode-mem gate retarget — the extraction VM runs in parallel with strata (s
 RAM-budget note; code archived as obsolete in `llmsetup-custom-code.md` §11).
 headsup plugin registered in `~/.config/opencode/cli.json`.
 
+**Addendum (2026-12-26): `@arandevcode/opencode-thinking` uninstalled.** The plugin's TUI part
+failed at `setup` with `Inline keymap commands require bind`: the OpenCode TUI keymap validator
+accepts a command only as *named* (non-empty `id`) or *inline* (non-empty string `bind`), and the
+plugin shipped commands with just `name`/`title`/`category`/`run` (the `dist/v2.js` bridge mapping
+and the two `toggle-a`/`toggle-b` commands in `dist/tui.js`/`dist/tui.tsx`). Patches adding `id`
+fields to the cached copy were applied and verified, then the plugin was removed the same day —
+its flashing border/sidebar visual conveyed nothing the standard TUI does not already show. The
+`plugins` entry in `~/.config/opencode/opencode.json` was deleted (JSON re-validated), and the npm
+cache copy (`~/.cache/opencode/npm/@arandevcode/`) was removed.
+
 
 ## Appendix B — Minimal rebuild order
 
