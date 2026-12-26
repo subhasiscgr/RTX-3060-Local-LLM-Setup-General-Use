@@ -2140,6 +2140,93 @@ The command uses an absolute path because OpenCode does not expand `~` inside a
 command array. The tools are exposed under the `web-search` group and appear as
 `tools["web-search"].<tool>` in Code Mode.
 
+## 4. Headsup patch (opencode-headsup) — crash fix for OpenCode 2.6.7
+
+Locally patched copy of `@banburist/opencode-headsup` v0.5.0 installed from
+`/home/subhasis/opencode-headsup` (registered in `~/.config/opencode/cli.json` as
+`plugins: ["/home/subhasis/opencode-headsup"]`).
+
+**Crash on OpenCode 2.6.7.** Every sidebar render toasted:
+`opencode-headsup crashed in slot sidebar.footer: undefined is not an object (evaluating 'e.length')`.
+Root cause: on OpenCode 2.6.7 `ctx.theme` paths like `text.action.primary` resolve to a
+palette object (`{base,focused,selected,disabled,pressed,hovered}`), not a colour string. The
+stock `themeColor()` returned any value that was not `undefined`/`null`/function, so it
+returned the whole palette object; passed as `<span style={{ fg }}>` the object made OpenTUI
+throw `e.length` inside the slot render. Fix: commit `54e6675` adds an `asColor()` guard and
+makes `themeColor` return `asColor(v)` only.
+
+**Live path:** `/home/subhasis/opencode-headsup/tui.tsx` — `themeColor` and `asColor` at
+lines ~248-285 of the patched file. Clone keeps `.git`; commit `54e6675` "Fix crash from
+palette objects used as span colors"; repo ahead of origin by 1. Backup:
+`~/.config/opencode/cli.json.bak-headsup-local-2026-12-25-105843`.
+
+**Verification:** `tsc --noEmit` passes (TYPECHECK_RC=0). An isolated pty-captured TUI run
+(`script -qec ... opencode --standalone -s ses_test`) rendered `details ›` and `last turn`
+with **zero** crash toasts. Full bun test suite not run (bun not installed).
+
+The exact patch (git diff from commit `54e6675` on the local clone, applied to `tui.tsx`):
+
+````diff
+@@ -245,11 +245,27 @@ export default Plugin.define({
+     // plugins use at least three shapes (text.subdued; text.muted/text.base;
+     // textMuted; background.raised.base), so each known path is tried and a
+     // missing colour means "no colour", never a throw.
++    // Colours in the runtime theme are either strings or RGBA objects (a
++    // `toInts` method / typed `buffer`). Some paths that look like colours are
++    // palettes of states instead (2.6.x: text.action.primary is
++    // {base,focused,selected,disabled,pressed,hovered}); passing one of those
++    // to a span style makes OpenTUI throw, so take its base colour or skip it.
++    const asColor = (v: unknown, depth = 3): unknown => {
++      if (v === undefined || v === null || typeof v === "function") return undefined
++      if (typeof v === "string") return v
++      if (typeof v === "object") {
++        const o = v as Record<string, unknown>
++        if (typeof o.toInts === "function" || ArrayBuffer.isView(o.buffer)) return v
++        if (depth > 0) return asColor(o.base ?? o.default, depth - 1)
++      }
++      return undefined
++    }
+     const themeColor = (...paths: string[]): unknown => {
+       for (const path of paths) {
+         let v: unknown = ctx.theme
+         for (const k of path.split(".")) v = v && typeof v === "object" ? (v as Record<string, unknown>)[k] : undefined
+-        if (v !== undefined && v !== null && typeof v !== "function") return v
++        const c = asColor(v)
++        if (c !== undefined) return c
+       }
+       return undefined
+     }
+````
+
+Resulting code in the patched `tui.tsx` (lines ~248-272):
+
+````typescript
+    // Colours in the runtime theme are either strings or RGBA objects (a
+    // `toInts` method / typed `buffer`). Some paths that look like colours are
+    // palettes of states instead (2.6.x: text.action.primary is
+    // {base,focused,selected,disabled,pressed,hovered}); passing one of those
+    // to a span style makes OpenTUI throw, so take its base colour or skip it.
+    const asColor = (v: unknown, depth = 3): unknown => {
+      if (v === undefined || v === null || typeof v === "function") return undefined
+      if (typeof v === "string") return v
+      if (typeof v === "object") {
+        const o = v as Record<string, unknown>
+        if (typeof o.toInts === "function" || ArrayBuffer.isView(o.buffer)) return v
+        if (depth > 0) return asColor(o.base ?? o.default, depth - 1)
+      }
+      return undefined
+    }
+    const themeColor = (...paths: string[]): unknown => {
+      for (const path of paths) {
+        let v: unknown = ctx.theme
+        for (const k of path.split(".")) v = v && typeof v === "object" ? (v as Record<string, unknown>)[k] : undefined
+        const c = asColor(v)
+        if (c !== undefined) return c
+      }
+      return undefined
+    }
+````
+
 ## Environment variables
 
 | Variable | Default | Description |

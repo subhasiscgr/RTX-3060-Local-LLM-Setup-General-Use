@@ -1021,6 +1021,20 @@ pipeline. Do not re-add it to the client config until that work is complete.
   It is a **TUI/CLI-level plugin registered in `~/.config/opencode/cli.json`**
   (`"plugins": ["<local path>"]`) — NOT in the server `plugins` array. The npm package install
   failed (registry 404), so it is installed from the local path `/home/subhasis/opencode-headsup`.
+  **Crash on OpenCode 2.6.7 (2026-12-25).** The stock 0.5.0 plugin crashed the sidebar on
+  every render with the toast: `opencode-headsup crashed in slot sidebar.footer:
+  undefined is not an object (evaluating 'e.length')`. Root cause: on OpenCode 2.6.7 the
+  runtime `ctx.theme` values are colour strings or RGBA objects, but paths like
+  `text.action.primary` resolve to a *palette object*
+  (`{base,focused,selected,disabled,pressed,hovered}`), and the stock `themeColor()` returned
+  that whole object (it only rejected `undefined`/`null`/functions). Passed as a `<span>`
+  `style.fg`, the palette object makes OpenTUI throw the observed `e.length` error inside the
+  slot. **Fix:** commit `54e6675` on the local clone adds an `asColor()` guard in `tui.tsx`
+  (`themeColor` now returns `asColor(v)` only); the exact patch is archived in
+  `llmsetup-custom-code.md`. Verified by typecheck (`tsc --noEmit`) and an isolated
+  pty-captured TUI run: `details ›` and `last turn` render, zero crash toasts; the full bun
+  test suite was not run (bun not installed). Config backup:
+  `~/.config/opencode/cli.json.bak-headsup-local-2026-12-25-105843`.
 
 - **Compact-model agent** (`general-purpose`, mode `all`): tells the model it is not a
   frontier 700B/1M-context model. Search before reasoning — two cases are mandatory
